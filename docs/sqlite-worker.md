@@ -10,6 +10,8 @@ The driver owns an exclusive serial operation executor on the writing connection
 
 Readiness reports `storage_execution: "fabpot"` and the effective synchronous mode. It omits `persistence_pid` because the package does not supervise the driver's child. Driver failures stop service when a storage operation observes them. The broker does not independently monitor idle child exits or replace failed connections.
 
+The package requires `amphp/process ^2.1.2`, including for downstream installs. Older 2.1.0 could close a process-exit pipe while retaining its disabled event-loop watcher. After the operating system reused that descriptor, destroying the old process handle could suppress a newer process's readiness notifications under libuv, leaving `join()` waiting even though the child had exited. This can affect long-lived embedded applications, not just tests. Upstream fixed the watcher lifetime in [amphp/process #85](https://github.com/amphp/process/pull/85); the minimum includes the follow-up wrapper-process fixes through 2.1.2.
+
 ## Cancellation and budgets
 
 `BrokerFactory` gives storage startup one 10-second deadline covering connection acquisition, configuration readback, and schema setup. Failure closes the acquired connection before releasing lifetime locks. The factory's `storageOperationTimeoutSeconds` argument changes this budget and the serving-operation budget; it must be positive and finite.
@@ -23,6 +25,8 @@ Connection cancellation can prevent storage work before it begins. It does not r
 Normal shutdown drains already-dispatched work before best-effort storage maintenance and close. Closing client sockets does not cancel that SQL or guarantee confirmation. Shutdown shares one five-second budget across draining, maintenance and driver close, starting at the first stop request. Fatal failure or exhaustion of that budget starts close immediately without granting another budget. Expiry during maintenance reports a maintenance deadline without changing the successful drain's exit status. Storage forwards cancellation from every close caller to the same driver close, whose own five-second ceiling still applies. A later caller can tighten an existing close to the original broker budget, but cannot restart close or extend its budget. Every caller awaits actual cleanup, even after cancellation. The broker waits for that cleanup before removing its socket or releasing locks.
 
 Use an external supervisor for a hard process-exit deadline. Configure it to clean up the entire process group after an abrupt broker exit.
+
+**Known upstream limit:** in the locked `amphp/parallel` 2.4.0, `vendor/amphp/parallel/src/Context/ProcessContext.php:284–288`, `join($cancellation)` passes cancellation to `receiveExitResult()` but not to the subsequent `$this->process->join()`. Thus the final process-exit wait is not independently cancellable through that API. Updating `amphp/process` fixes the lost-notification defect above; it does not fix this separate cancellation gap. This package does not patch or bypass that upstream join, and its shutdown budgets are not a substitute for an external hard process-exit deadline.
 
 ## Shutdown disk reclamation
 

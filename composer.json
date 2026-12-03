@@ -15,6 +15,7 @@
         "php": "^8.5",
         "ext-sqlite3": "*",
         "amphp/amp": "^3.1",
+        "amphp/process": "^2.1.2",
         "amphp/socket": "^2.4",
         "amphp/sync": "^2.3",
         "fabpot/amphp-sqlite3": "dev-development",
