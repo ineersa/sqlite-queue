@@ -7,9 +7,10 @@ namespace Ineersa\SqliteQueue;
 use Amp\ByteStream\ResourceStream;
 use Amp\Cancellation;
 use Amp\CompositeCancellation;
+use Amp\DeferredCancellation;
 use Amp\Socket\ConnectContext;
 use Amp\Socket\Socket;
-use Amp\TimeoutCancellation;
+use Amp\TimeoutException;
 use Ineersa\SqliteQueue\DTO\DeliveryDTO;
 use Ineersa\SqliteQueue\Exception\InvalidReceiptException;
 use Ineersa\SqliteQueue\Exception\TransportException;
@@ -21,6 +22,7 @@ use Ineersa\SqliteQueue\Protocol\Limits;
 use Ineersa\SqliteQueue\Protocol\Operation;
 use Ineersa\SqliteQueue\Protocol\ProtocolException;
 use Ineersa\SqliteQueue\ValueObject\QueueName;
+use Revolt\EventLoop;
 
 use function Amp\Socket\connect;
 
@@ -399,10 +401,18 @@ final class Client
         $ioFailure = null;
         try {
             if (null === $keepaliveIo) {
-                $deadline = new TimeoutCancellation($timeout ?? $this->timeout);
-                $cancellation = null === $cancellation ? $deadline : new CompositeCancellation($deadline, $cancellation);
-                Frame::write($this->socket, $bytes, $cancellation);
-                $reply = Frame::read($this->socket, $cancellation);
+                $deadline = new DeferredCancellation();
+                $timer = EventLoop::unreference(EventLoop::delay(
+                    $timeout ?? $this->timeout,
+                    static fn () => $deadline->cancel(new TimeoutException('Operation timed out')),
+                ));
+                try {
+                    $cancellation = null === $cancellation ? $deadline->getCancellation() : new CompositeCancellation($deadline->getCancellation(), $cancellation);
+                    Frame::write($this->socket, $bytes, $cancellation);
+                    $reply = Frame::read($this->socket, $cancellation);
+                } finally {
+                    EventLoop::cancel($timer);
+                }
             } else {
                 $keepaliveIo->write($bytes);
                 $reply = Frame::readUsing($keepaliveIo->read(...));

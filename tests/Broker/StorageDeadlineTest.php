@@ -13,6 +13,7 @@ use Amp\Parallel\Context\ProcessContext;
 use Amp\Parallel\Context\ProcessContextFactory;
 use Amp\Process\Process;
 use Amp\TimeoutCancellation;
+use Amp\TimeoutException;
 use Fabpot\Amp\Sqlite\SqliteConfig;
 use Fabpot\Amp\Sqlite\SqliteConnector;
 use Fabpot\Amp\Sqlite\SqliteJournalMode;
@@ -127,11 +128,18 @@ final class StorageDeadlineTest extends ProcessTestCase
             $this->fire(reset($timers));
             $this->assertSame(1, $running->await(new TimeoutCancellation(self::SAFETY_SECONDS)));
             foreach ([$operationFuture, $queued] as $future) {
+                $safety = new DeferredCancellation();
+                $timer = EventLoop::unreference(EventLoop::delay(
+                    self::SAFETY_SECONDS,
+                    static fn () => $safety->cancel(new TimeoutException('Operation timed out')),
+                ));
                 try {
-                    $future->await(new TimeoutCancellation(self::SAFETY_SECONDS));
+                    $future->await($safety->getCancellation());
                     $this->fail('A timed-out or queued request cannot receive confirmation.');
                 } catch (TransportException) {
                     $this->addToAssertionCount(1);
+                } finally {
+                    EventLoop::cancel($timer);
                 }
             }
             // Join the process, never the driver's already-owned Context result channel.

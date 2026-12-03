@@ -12,6 +12,7 @@ use Amp\Future;
 use Amp\Socket\ServerSocket;
 use Amp\Socket\Socket;
 use Amp\TimeoutCancellation;
+use Amp\TimeoutException;
 use Ineersa\SqliteQueue\Exception\ClientContextClosedException;
 use Ineersa\SqliteQueue\Exception\InvalidReceiptException;
 use Ineersa\SqliteQueue\Protocol\ControlField;
@@ -357,7 +358,12 @@ final class Broker
     private function storageOperation(\Closure $operation): mixed
     {
         $this->assertRunning();
-        $timeout = new TimeoutCancellation($this->storageOperationTimeoutSeconds, 'Broker storage operation deadline expired; outcome may be unknown.');
+        $deadline = new DeferredCancellation();
+        $timeout = $deadline->getCancellation();
+        $timer = EventLoop::unreference(EventLoop::delay(
+            $this->storageOperationTimeoutSeconds,
+            static fn () => $deadline->cancel(new TimeoutException('Broker storage operation deadline expired; outcome may be unknown.')),
+        ));
         // Expiry fails the broker even if the operation and cancellation complete together.
         $subscription = $timeout->subscribe(function (): void {
             $this->failed = true;
@@ -373,6 +379,8 @@ final class Broker
         try {
             return $future->await($timeout);
         } finally {
+            // Exception traces may retain cancellation objects; release the timer explicitly.
+            EventLoop::cancel($timer);
             $timeout->unsubscribe($subscription);
         }
     }
