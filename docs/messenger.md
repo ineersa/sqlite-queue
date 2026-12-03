@@ -27,6 +27,10 @@ The adapter opens separate socket connections for queue operations and notificat
 
 For direct PHP construction, `Transport` requires distinct operation and notification `BrokerConnection` owners and the absolute broker endpoint path. Each owner receives a closure that accepts Amp `Cancellation` and returns a fresh `Client`. `TransportFactory` supplies these dependencies for normal Messenger use.
 
+`Transport::close()` releases both sockets without opening replacements. A closed transport reconnects lazily on its next operation, matching Symfony's AMQP and Redis transports; this supports reusing the same service after Symfony 8.2 closes receivers when a worker run ends. Repeated close calls are safe. Each old connection owner remains permanently closed: cancellation of an in-flight acquisition also closes any late-returned client, without replacing a newer connection. Failed acquisitions or operations are not automatically retried or replayed; explicit `close()` starts a new lifetime for subsequent use.
+
+Receipts claimed before close remain bound to the old broker session. They cannot be acknowledged or rejected on the new connection, even through the same transport instance. Unsettled messages remain subject to normal visibility expiry; closing and reconnecting neither transfers a reservation nor confirms an unknown write outcome.
+
 ## Serialization and settlement
 
 The configured Messenger serializer handles envelopes. The broker stores opaque bytes and never deserializes application objects. The adapter encodes serializer headers as JSON string values. Headers must be valid UTF-8; NUL characters are preserved.

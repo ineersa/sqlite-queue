@@ -63,6 +63,12 @@ final class BrokerConnection
         return $client;
     }
 
+    /** A new lifetime using the same connector; this owner is never reopened. */
+    public function fresh(): self
+    {
+        return new self($this->connect);
+    }
+
     public function close(): void
     {
         $connection = $this->connection;
