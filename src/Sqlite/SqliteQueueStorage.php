@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ineersa\SqliteQueue\Sqlite;
 
 use Amp\Cancellation;
+use Amp\CancelledException;
 use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Fabpot\Amp\Sqlite\SqliteConfig;
@@ -234,33 +235,39 @@ final class SqliteQueueStorage
      */
     public function maintain(Cancellation $cancellation): MaintenanceResultDTO
     {
-        if ($cancellation->isRequested()) {
-            return new MaintenanceResultDTO(MaintenanceOutcomeEnum::DeadlineReached, null);
-        }
-        $maintenance = async(function () use ($cancellation): MaintenanceResultDTO {
-            $this->executor->close();
-            if (0 !== self::scalar($this->connection, 'PRAGMA wal_checkpoint(TRUNCATE)')) {
-                return new MaintenanceResultDTO(MaintenanceOutcomeEnum::Busy, null);
-            }
-            $pageSize = (int) self::scalar($this->connection, 'PRAGMA page_size');
-            $pages = (int) self::scalar($this->connection, 'PRAGMA page_count');
-            $freePages = (int) self::scalar($this->connection, 'PRAGMA freelist_count');
-            if ($freePages * $pageSize < self::MINIMUM_RECLAIMABLE_BYTES || $freePages * self::FREE_PAGE_RATIO_DENOMINATOR < $pages) {
-                return new MaintenanceResultDTO(MaintenanceOutcomeEnum::SkippedBelowThreshold, null);
-            }
-            $cancellation->throwIfRequested();
-            $this->connection->query('VACUUM')->close();
-            if (0 !== self::scalar($this->connection, 'PRAGMA wal_checkpoint(TRUNCATE)')) {
-                return new MaintenanceResultDTO(MaintenanceOutcomeEnum::Busy, null);
-            }
-
-            return new MaintenanceResultDTO(MaintenanceOutcomeEnum::Completed, null);
-        });
-        $maintenance->ignore();
         try {
+            $cancellation->throwIfRequested();
+            $maintenance = async(function () use ($cancellation): MaintenanceResultDTO {
+                // A cancelled WAIT can leave its notifier lookup dispatched. Queue a serial
+                // barrier before releasing executor ownership, only on this shutdown path.
+                $drained = $this->executor->run(QueueWorkerProtocol::OPERATION_NAME, ['operation' => QueueStorageOperation::Drain->value], Mode::ReadOnly);
+                $this->requireOutcome($drained, Outcome::ReadOnly, 'Storage drain');
+                $cancellation->throwIfRequested();
+                $this->executor->close();
+                if (0 !== self::scalar($this->connection, 'PRAGMA wal_checkpoint(TRUNCATE)')) {
+                    return new MaintenanceResultDTO(MaintenanceOutcomeEnum::Busy, null);
+                }
+                $pageSize = (int) self::scalar($this->connection, 'PRAGMA page_size');
+                $pages = (int) self::scalar($this->connection, 'PRAGMA page_count');
+                $freePages = (int) self::scalar($this->connection, 'PRAGMA freelist_count');
+                if ($freePages * $pageSize < self::MINIMUM_RECLAIMABLE_BYTES || $freePages * self::FREE_PAGE_RATIO_DENOMINATOR < $pages) {
+                    return new MaintenanceResultDTO(MaintenanceOutcomeEnum::SkippedBelowThreshold, null);
+                }
+                $cancellation->throwIfRequested();
+                $this->connection->query('VACUUM')->close();
+                if (0 !== self::scalar($this->connection, 'PRAGMA wal_checkpoint(TRUNCATE)')) {
+                    return new MaintenanceResultDTO(MaintenanceOutcomeEnum::Busy, null);
+                }
+
+                return new MaintenanceResultDTO(MaintenanceOutcomeEnum::Completed, null);
+            });
+            $maintenance->ignore();
+
             return $maintenance->await($cancellation);
         } catch (\Throwable $error) {
-            return new MaintenanceResultDTO($cancellation->isRequested() ? MaintenanceOutcomeEnum::DeadlineReached : MaintenanceOutcomeEnum::Failed, $error->getMessage());
+            $diagnostic = $error instanceof CancelledException ? ($error->getPrevious() ?? $error) : $error;
+
+            return new MaintenanceResultDTO($cancellation->isRequested() ? MaintenanceOutcomeEnum::DeadlineReached : MaintenanceOutcomeEnum::Failed, $diagnostic->getMessage());
         }
     }
 

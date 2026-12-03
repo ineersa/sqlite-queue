@@ -154,6 +154,6 @@ final class BrokerCommand extends BaseCommand
     /** @param array<string, int|string> $event */
     private function write(array $event, OutputInterface $output): void
     {
-        $output->writeln(json_encode($event, \JSON_THROW_ON_ERROR), OutputInterface::OUTPUT_RAW);
+        $output->writeln(json_encode($event, \JSON_THROW_ON_ERROR | \JSON_INVALID_UTF8_SUBSTITUTE), OutputInterface::OUTPUT_RAW);
     }
 }
