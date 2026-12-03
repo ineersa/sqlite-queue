@@ -113,6 +113,11 @@ final class BrokerProcessTest extends TestCase
         array_pop($this->clients);
 
         $this->stopBroker($first);
+        $shutdownOutput = new BufferedReader($first->getStdout());
+        $maintenance = json_decode((string) $shutdownOutput->readUntil("\n", new TimeoutCancellation(self::SIGNAL_BOUND_SECONDS)), true, flags: \JSON_THROW_ON_ERROR);
+        $this->assertSame(['event' => 'maintenance', 'outcome' => 'skipped_below_threshold'], $maintenance);
+        $stopped = json_decode((string) $shutdownOutput->readUntil("\n", new TimeoutCancellation(self::SIGNAL_BOUND_SECONDS)), true, flags: \JSON_THROW_ON_ERROR);
+        $this->assertSame(['event' => 'stopped', 'exit_code' => 0], $stopped);
         $this->assertTrackedGone();
         $this->assertFileDoesNotExist($this->socket, 'Completed shutdown must release the endpoint.');
         $this->assertFileExists($database, 'Shutdown must preserve the database.');

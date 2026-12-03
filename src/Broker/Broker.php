@@ -21,6 +21,8 @@ use Ineersa\SqliteQueue\Protocol\Limits;
 use Ineersa\SqliteQueue\Protocol\Operation;
 use Ineersa\SqliteQueue\Protocol\ProtocolException;
 use Ineersa\SqliteQueue\Queue;
+use Ineersa\SqliteQueue\Sqlite\DTO\MaintenanceResultDTO;
+use Ineersa\SqliteQueue\Sqlite\MaintenanceOutcomeEnum;
 use Ineersa\SqliteQueue\Sqlite\SqliteQueueStorage;
 use Ineersa\SqliteQueue\ValueObject\QueueName;
 use Revolt\EventLoop;
@@ -46,6 +48,9 @@ final class Broker
     private bool $stopping = false;
     private bool $started = false;
     private bool $failed = false;
+    /** After a healthy drain, deadline expiry affects maintenance, not queue success. */
+    private bool $maintenancePhase = false;
+    private MaintenanceResultDTO $maintenanceResult;
     /**
      * One deadline for the whole shutdown, created with the broker so no shutdown path can arm a
      * second one. It is created here but armed on the first stop request: a serving broker must
@@ -73,6 +78,7 @@ final class Broker
             throw new \InvalidArgumentException('Storage operation timeout must be positive seconds.');
         }
         $this->deadline = new DeferredCancellation();
+        $this->maintenanceResult = new MaintenanceResultDTO(MaintenanceOutcomeEnum::NotAttempted, null);
         $this->notifier = new QueueNotifier(
             fn (QueueName $name, ?Cancellation $cancellation): ?int => $this->storageOperation(fn (): ?int => $this->queue->earliestEligibility($name, $cancellation)),
             $this->clock,
@@ -146,6 +152,11 @@ final class Broker
                     $failure ??= $error;
                 }
             }
+            if (!$this->failed && null === $failure && [] === $this->shutdownTasks) {
+                $this->maintenancePhase = true;
+                $this->maintenanceResult = $this->storage->maintain($budget);
+                $this->maintenancePhase = false;
+            }
             $this->startStorageClose();
             foreach ($this->shutdownTasks as $task) {
                 try {
@@ -172,6 +183,11 @@ final class Broker
         }
 
         return $this->failed ? 1 : 0;
+    }
+
+    public function maintenanceResult(): MaintenanceResultDTO
+    {
+        return $this->maintenanceResult;
     }
 
     public function stop(): void
@@ -208,7 +224,9 @@ final class Broker
     private function armShutdownDeadline(): void
     {
         $this->shutdownTimer = EventLoop::delay(self::SHUTDOWN_BUDGET_SECONDS, function (): void {
-            $this->failed = true;
+            if (!$this->maintenancePhase) {
+                $this->failed = true;
+            }
             $this->deadline->cancel(new \RuntimeException('Broker shutdown budget exhausted.'));
             $this->startStorageClose();
         });

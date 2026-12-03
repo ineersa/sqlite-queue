@@ -28,6 +28,8 @@ Start the broker with `vendor/bin/sqlite-queue broker`, then connect with `Clien
 
 [Run the broker and use the client](docs/broker.md) provides working examples and production restart guidance.
 
+Clean shutdown performs best-effort WAL truncation and reclaims large free lists without changing pending messages. See [shutdown disk reclamation](docs/sqlite-worker.md#shutdown-disk-reclamation) for thresholds, size bounds, budgets and maintenance diagnostics.
+
 ## Delivery guarantees
 
 - A successful send or settlement is confirmed only after SQLite commits, using WAL and synchronous NORMAL by default. Choose FULL for stronger durability across OS crashes or power loss. See [durability guarantees](docs/contracts.md#storage-and-durability).

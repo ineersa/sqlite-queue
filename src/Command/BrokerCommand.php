@@ -9,6 +9,7 @@ use Fabpot\Amp\Sqlite\Worker\Operation;
 use Ineersa\SqliteQueue\Broker\BrokerEventEnum;
 use Ineersa\SqliteQueue\Broker\BrokerFactory;
 use Ineersa\SqliteQueue\Queue;
+use Ineersa\SqliteQueue\Sqlite\MaintenanceOutcomeEnum;
 use Ineersa\SqliteQueue\Sqlite\QueueWorkerOperation;
 use Ineersa\SqliteQueue\Sqlite\SqliteSynchronousMode;
 use Revolt\EventLoop;
@@ -119,6 +120,16 @@ final class BrokerCommand extends BaseCommand
             $code = $broker->run(function (array $event) use ($output): void {
                 $this->write($event, $output);
             }, $shutdown->getCancellation());
+            $maintenance = $broker->maintenanceResult();
+            $event = ['event' => BrokerEventEnum::Maintenance->value, 'outcome' => $maintenance->outcome->value];
+            if (null !== $maintenance->error) {
+                $event['error'] = $maintenance->error;
+            }
+            $diagnosticOutput = match ($maintenance->outcome) {
+                MaintenanceOutcomeEnum::Busy, MaintenanceOutcomeEnum::Failed, MaintenanceOutcomeEnum::DeadlineReached => $errors,
+                default => $output,
+            };
+            $this->write($event, $diagnosticOutput);
             $this->write(['event' => BrokerEventEnum::Stopped->value, 'exit_code' => $code], $output);
 
             return $code;

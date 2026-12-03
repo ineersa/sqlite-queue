@@ -8,6 +8,7 @@ namespace Ineersa\SqliteQueue\Broker;
 enum BrokerEventEnum: string
 {
     case Ready = 'ready';
+    case Maintenance = 'maintenance';
     case Stopped = 'stopped';
     case Failed = 'failed';
 }
