@@ -52,7 +52,7 @@ See [Package contracts](docs/contracts.md) for the full guarantees and limits.
 
 ## Development
 
-Run `composer install` in this checkout. See [AGENTS.md](AGENTS.md) for Castor commands and development rules. Benchmarks require Linux, `/proc`, and the additional extensions listed in [the benchmark guide](bench/README.md).
+Run `composer install` in this checkout. See [AGENTS.md](AGENTS.md) for the global Castor prerequisite, commands and development rules. Benchmarks require Linux, `/proc`, and the additional extensions listed in [the benchmark guide](bench/README.md).
 
 ## License
 

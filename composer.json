@@ -32,7 +32,6 @@
         "ext-posix": "*",
         "doctrine/dbal": "^4.3",
         "friendsofphp/php-cs-fixer": "^3.95",
-        "jolicode/castor": "^1.0",
         "phpstan/phpstan": "^2.1",
         "phpstan/phpstan-phpunit": "^2.0",
         "phpstan/phpstan-strict-rules": "^2.0",

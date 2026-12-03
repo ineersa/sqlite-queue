@@ -7,7 +7,7 @@ The benchmark publishes through configured Symfony buses and starts stock `messe
 Install dependencies with `composer install`, then run:
 
 ```sh
-	XDEBUG_MODE=off vendor/bin/castor bench --smoke --workload=concurrent
+	XDEBUG_MODE=off castor bench --smoke --workload=concurrent
 ```
 
 Smoke verifies wiring, payloads, accounting, and cleanup. It is not performance evidence.
@@ -19,13 +19,13 @@ The available workloads are `roundtrip`, `concurrent`, `application`, `idle`, `m
 `--polling-ms` sets Doctrine's idle poll interval in integer milliseconds, from 1 to 1000. The default is 50 ms. Use 1000 for Symfony's one-second polling comparison. Broker consumers use notification WAIT in both cases. Each capture records the selected interval.
 
 ```sh
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=roundtrip --duration=60 --synchronous=normal
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=roundtrip --duration=60 --synchronous=full
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=concurrent --synchronous=normal
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=concurrent --synchronous=normal --polling-ms=1000
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=application --duration=60
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=idle --duration=60
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=retention
+	XDEBUG_MODE=off castor bench --workload=roundtrip --duration=60 --synchronous=normal
+	XDEBUG_MODE=off castor bench --workload=roundtrip --duration=60 --synchronous=full
+	XDEBUG_MODE=off castor bench --workload=concurrent --synchronous=normal
+	XDEBUG_MODE=off castor bench --workload=concurrent --synchronous=normal --polling-ms=1000
+	XDEBUG_MODE=off castor bench --workload=application --duration=60
+	XDEBUG_MODE=off castor bench --workload=idle --duration=60
+	XDEBUG_MODE=off castor bench --workload=retention
 ```
 
 Time-based workloads default to 60 seconds per backend, about two minutes plus setup. Concurrent uses a fixed 3000-message cohort. Retention uses twenty cycles of one hundred messages. Smoke substitutes explicitly small cohorts.
@@ -35,7 +35,7 @@ Time-based workloads default to 60 seconds per backend, about two minutes plus s
 Each worker resolves only its selected observed transports. Single-queue consumers do not open an unused results connection; the multi-queue consumer intentionally opens both.
 
 ```sh
-	XDEBUG_MODE=off vendor/bin/castor bench --smoke --workload=multi-queue
+	XDEBUG_MODE=off castor bench --smoke --workload=multi-queue
 ```
 
 Commit the source before publishing measurements so the recorded revision identifies the code. Run one command at a time without competing builds or benchmarks. Do not retry failed comparisons until green.

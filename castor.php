@@ -4,8 +4,7 @@ declare(strict_types=1);
 
 use function Castor\import;
 
-// Composer provides Castor's types and version; avoid generated stubs and update notices.
-putenv('CASTOR_GENERATE_STUBS=0');
+// Global Castor generates its own ignored stubs for PHPStan; keep update notices off task output.
 putenv('CASTOR_DISABLE_VERSION_CHECK=1');
 
 if (!defined('CASTOR_USE_CHDIR')) {

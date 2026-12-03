@@ -11,7 +11,7 @@ use Symfony\Component\Filesystem\Filesystem;
 #[AsTask(name: 'composer:validate', namespace: '', description: 'Validate Composer metadata; save output under var/qa.')]
 function composer_validate(): int
 {
-    return report('composer:validate', [\PHP_BINARY, 'vendor/bin/composer', 'validate', '--no-check-publish', '--no-ansi', '--no-interaction']);
+    return report('composer:validate', ['composer', 'validate', '--no-check-publish', '--no-ansi', '--no-interaction']);
 }
 
 #[AsTask(name: 'cs:fix', namespace: '', description: 'Apply PHP CS Fixer rules; save a JSON report.')]

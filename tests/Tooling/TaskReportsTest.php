@@ -84,7 +84,7 @@ final class TaskReportsTest extends TestCase
 
     private function runProbe(): Process
     {
-        $process = new Process([\PHP_BINARY, \dirname(__DIR__, 2).'/vendor/bin/castor', 'probe', '--no-ansi', '--no-interaction'], $this->directory, [
+        $process = new Process(['castor', 'probe', '--no-ansi', '--no-interaction'], $this->directory, [
             'CASTOR_GENERATE_STUBS' => '0',
             'CASTOR_DISABLE_VERSION_CHECK' => '1',
         ], timeout: 20);

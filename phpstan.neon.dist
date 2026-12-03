@@ -1,9 +1,12 @@
 includes:
     - vendor/phpstan/phpstan-strict-rules/rules.neon
     - vendor/phpstan/phpstan-phpunit/extension.neon
-    - vendor/jolicode/castor/extension.neon
 
 parameters:
+    scanFiles:
+        - .castor.stub.php
+    typeAliases:
+        ContextData: 'array<string, mixed>'
     level: 6
     treatPhpDocTypesAsCertain: false
     paths:
