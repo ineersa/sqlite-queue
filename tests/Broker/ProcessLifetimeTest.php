@@ -9,6 +9,8 @@ use Amp\Process\Process;
 use Amp\TimeoutCancellation;
 use PHPUnit\Framework\TestCase;
 use Revolt\EventLoop;
+use Revolt\EventLoop\Driver\TracingDriver;
+use Revolt\EventLoop\Internal\AbstractDriver;
 use Revolt\EventLoop\Internal\StreamCallback;
 
 final class ProcessLifetimeTest extends TestCase
@@ -63,11 +65,11 @@ final class ProcessLifetimeTest extends TestCase
     private function assertWatchedStreamsRemainOpen(array $identifiers): void
     {
         $driver = EventLoop::getDriver();
-        $reflection = new \ReflectionObject($driver);
-        while (!$reflection->hasProperty('callbacks')) {
-            $reflection = $reflection->getParentClass();
+        if ($driver instanceof TracingDriver) {
+            $driver = (new \ReflectionProperty(TracingDriver::class, 'driver'))->getValue($driver);
         }
-        $callbacks = $reflection->getProperty('callbacks')->getValue($driver);
+        $this->assertInstanceOf(AbstractDriver::class, $driver);
+        $callbacks = (new \ReflectionProperty(AbstractDriver::class, 'callbacks'))->getValue($driver);
         $checked = 0;
         foreach ($identifiers as $id) {
             $callback = $callbacks[$id] ?? null;
