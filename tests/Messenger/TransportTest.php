@@ -686,8 +686,9 @@ final class TransportTest extends TestCase
             try {
                 $pending->await(new TimeoutCancellation(self::PROBE_SAFETY_SECONDS));
                 $this->fail('The old acquisition must remain cancelled.');
-            } catch (CancelledException) {
-                $this->assertTrue(true);
+            } catch (CancelledException $error) {
+                $this->assertNotInstanceOf(\Amp\TimeoutException::class, $error->getPrevious());
+                $this->assertTrue($pending->isComplete(), 'Cancellation must finish the old operation, not hit the safety timeout.');
             }
             try {
                 $this->clients[0]->receive('jobs');
@@ -700,6 +701,30 @@ final class TransportTest extends TestCase
             $this->assertCount(1, $messages);
             $transport->ack($messages[0]);
             $this->assertSame(2, $attempts, 'Late cleanup must not clobber or reacquire the new client.');
+            $transport->close();
+        });
+    }
+
+    public function testStaleHeartbeatNeverAcquiresOrPoisonsANewOperationsConnection(): void
+    {
+        $this->runAsync(function (): void {
+            $this->startBroker();
+            $transport = $this->transport();
+            $transport->send(new Envelope(new TransportProbeMessage('old receipt')));
+            $old = iterator_to_array($transport->get())[0];
+            $transport->send(new Envelope(new TransportProbeMessage('next lifetime')));
+            $transport->close();
+            $connections = \count($this->clients);
+            $transport->keepalive($old);
+            $this->assertCount($connections, $this->clients, 'A tick on a closed owner does nothing.');
+            $this->assertTrue($transport->wait(self::PROBE_SAFETY_SECONDS * 1000, new NullCancellation()));
+            $connections = \count($this->clients);
+            $transport->keepalive($old);
+            $this->assertCount($connections, $this->clients, 'A tick on a fresh unacquired owner does nothing.');
+            $messages = iterator_to_array($transport->get());
+            $this->assertCount(1, $messages);
+            $transport->ack($messages[0]);
+            $this->assertCount($connections + 1, $this->clients);
             $transport->close();
         });
     }

@@ -63,6 +63,12 @@ final class BrokerConnection
         return $client;
     }
 
+    /** No client is normal before acquisition or after close; heartbeats must not acquire one. */
+    public function connectedClient(): ?Client
+    {
+        return $this->connection instanceof Client ? $this->connection : null;
+    }
+
     /** A new lifetime using the same connector; this owner is never reopened. */
     public function fresh(): self
     {

@@ -112,7 +112,6 @@ final class Transport implements TransportInterface, CloseableTransportInterface
     {
         $stamp = $this->receiptStamp($envelope);
         $this->throwDeferredKeepaliveError();
-        $this->renewClosedConnections();
         $minimum = $seconds ?? 0;
         if ($minimum < 0) {
             throw new \InvalidArgumentException('Keepalive seconds must be nonnegative.');
@@ -126,7 +125,7 @@ final class Transport implements TransportInterface, CloseableTransportInterface
         }
 
         try {
-            $this->operations->client()->keepaliveSignalSafe(
+            $this->operations->connectedClient()?->keepaliveSignalSafe(
                 $stamp->receipt,
                 $minimum * 1000,
                 function (\Throwable $error): void {
