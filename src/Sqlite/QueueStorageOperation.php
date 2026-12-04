@@ -11,4 +11,6 @@ enum QueueStorageOperation: string
     case Settle = 'settle';
     case Keepalive = 'keepalive';
     case Eligibility = 'eligibility';
+    /** Shutdown-only serial barrier; not part of the client wire protocol. */
+    case Drain = 'drain';
 }

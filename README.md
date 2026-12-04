@@ -58,6 +58,8 @@ Supervise the broker and consumers separately. Keep the database and socket priv
 
 [Operate the queue](docs/operations.md) covers shutdown, failure recovery, disk growth, stale sockets, and offline backup and restore. Test application recovery and duplicate-effect protection before deployment.
 
+A healthy shutdown attempts WAL truncation and conditional database-space reclamation within the existing cleanup budget. See [shutdown disk reclamation](docs/sqlite-worker.md#shutdown-disk-reclamation) for thresholds, outcome events, and guarantees for existing databases.
+
 ## Reference
 
 - [Configuration](docs/configuration.md): every broker option, bundle setting, transport timeout, and consumer control, with units, defaults, and precedence.

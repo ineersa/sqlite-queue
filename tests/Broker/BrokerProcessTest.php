@@ -12,6 +12,7 @@ use Amp\Socket\Socket;
 use Amp\TimeoutCancellation;
 use Ineersa\SqliteQueue\Client;
 use Ineersa\SqliteQueue\Exception\TransportException;
+use Ineersa\SqliteQueue\Sqlite\QueueSql;
 use Ineersa\SqliteQueue\Tests\Support\IsolatedDatabase;
 use Ineersa\SqliteQueue\Tests\Support\ProcessTree;
 use PHPUnit\Framework\Attributes\RequiresOperatingSystem;
@@ -38,6 +39,8 @@ final class BrokerProcessTest extends TestCase
     private const int REAL_TIMER_DELAY_MS = 200;
     /** Safety bound around a real due-timer WAIT smoke, in seconds. */
     private const float REAL_TIMER_SAFETY_SECONDS = 5.0;
+    private const int RECLAIMABLE_PAYLOAD_BYTES = 2_097_152;
+    private const string INVALID_UTF8_COLLATION = "unavailable\xff";
     private ?IsolatedDatabase $fixture = null;
     private string $socket = '';
     /** @var list<Process> */
@@ -113,6 +116,11 @@ final class BrokerProcessTest extends TestCase
         array_pop($this->clients);
 
         $this->stopBroker($first);
+        $shutdownOutput = new BufferedReader($first->getStdout());
+        $maintenance = json_decode((string) $shutdownOutput->readUntil("\n", new TimeoutCancellation(self::SIGNAL_BOUND_SECONDS)), true, flags: \JSON_THROW_ON_ERROR);
+        $this->assertSame(['event' => 'maintenance', 'outcome' => 'skipped_below_threshold'], $maintenance);
+        $stopped = json_decode((string) $shutdownOutput->readUntil("\n", new TimeoutCancellation(self::SIGNAL_BOUND_SECONDS)), true, flags: \JSON_THROW_ON_ERROR);
+        $this->assertSame(['event' => 'stopped', 'exit_code' => 0], $stopped);
         $this->assertTrackedGone();
         $this->assertFileDoesNotExist($this->socket, 'Completed shutdown must release the endpoint.');
         $this->assertFileExists($database, 'Shutdown must preserve the database.');
@@ -130,6 +138,31 @@ final class BrokerProcessTest extends TestCase
         $this->stopBroker($second);
         $this->assertTrackedGone();
         $this->assertFileExists($database);
+    }
+
+    public function testMaintenanceErrorWithInvalidUtf8IsReportedWithoutFailingDrain(): void
+    {
+        $database = $this->fixture->path();
+        $db = new \SQLite3($database);
+        try {
+            $db->exec(QueueSql::SCHEMA_SQL);
+            $db->createCollation(self::INVALID_UTF8_COLLATION, strcmp(...));
+            $db->exec('CREATE TABLE other (value TEXT COLLATE "'.self::INVALID_UTF8_COLLATION.'")');
+            $db->exec('CREATE INDEX other_values ON other(value)');
+            $db->exec("INSERT INTO queue_messages(queue,body,headers,available_at) VALUES ('garbage',zeroblob(".self::RECLAIMABLE_PAYLOAD_BYTES."),X'',0)");
+            $db->exec('DELETE FROM queue_messages');
+        } finally {
+            $db->close();
+        }
+        chmod($database, 0o600);
+        $broker = $this->startBroker($database, $this->socket);
+        $this->stopBroker($broker);
+        $maintenance = json_decode((string) (new BufferedReader($broker->getStderr()))->readUntil("\n", new TimeoutCancellation(self::SIGNAL_BOUND_SECONDS)), true, flags: \JSON_THROW_ON_ERROR);
+        $this->assertSame('maintenance', $maintenance['event']);
+        $this->assertSame('failed', $maintenance['outcome']);
+        $this->assertStringContainsString("no such collation sequence: unavailable\u{FFFD}", $maintenance['error']);
+        $stopped = json_decode((string) (new BufferedReader($broker->getStdout()))->readUntil("\n", new TimeoutCancellation(self::SIGNAL_BOUND_SECONDS)), true, flags: \JSON_THROW_ON_ERROR);
+        $this->assertSame(['event' => 'stopped', 'exit_code' => 0], $stopped);
     }
 
     public function testExclusiveOwnershipRejectsConflictingBrokers(): void

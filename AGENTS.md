@@ -1,8 +1,8 @@
 # Agent instructions
 
-Use Castor for development and validation. Run `composer install` to install the locked task runner at `vendor/bin/castor`. Do not add Composer QA scripts.
+Use Castor for development and validation. Prerequisite: Castor 1.7.0 or newer installed globally as `castor` on `PATH`, plus Composer on `PATH`. Run `composer install` for the locked project dependencies. Do not add Composer QA scripts.
 
-Before submitting changes, run `vendor/bin/castor cs:fix`, then `vendor/bin/castor qa`. Read the result files for any failed task and fix the findings. Do not add PHPStan baselines, ignores, or disable strict rules to make QA pass.
+Before submitting changes, run `castor cs:fix`, then `castor qa`. Read the result files for any failed task and fix the findings. Do not add PHPStan baselines, ignores, or disable strict rules to make QA pass.
 
 Keep console output brief and machine-readable. Write diagnostics to report files instead of dumping them into the conversation. Tasks live in `.castor/`, imported by `castor.php`.
 
@@ -28,16 +28,16 @@ Apply these rules throughout the repository, including implementation, tooling, 
 
 | Command | Scope |
 | --- | --- |
-| `vendor/bin/castor composer:validate` | Validate Composer metadata and lock consistency. |
-| `vendor/bin/castor cs:check` | Check formatting without edits. Include diffs in the JSON report. |
-| `vendor/bin/castor cs:fix` | Apply the configured formatting rules. |
-| `vendor/bin/castor phpstan` | Analyze implementation and tooling code. Optional `--path=bench/src` overrides configured paths. |
-| `vendor/bin/castor test` | Run all correctness tests. Optional `--filter=TaskReportsTest` selects tests. |
-| `vendor/bin/castor test:sqlite` | Run package SQLite worker and storage tests, with optional `--filter`. |
-| `vendor/bin/castor test:broker` | Run protocol, client, and broker tests, with optional `--filter`. |
-| `vendor/bin/castor test:bench` | Run benchmark correctness tests, with optional `--filter`. |
-| `vendor/bin/castor qa` | Run validation, formatting checks, PHPStan, and tests in that order. No formatting edits. |
-| `vendor/bin/castor bench --smoke --workload=roundtrip` | Run a smoke benchmark. Omit `--smoke` for measured runs; omit `--workload` for all workloads. |
+| `castor composer:validate` | Validate Composer metadata and lock consistency. |
+| `castor cs:check` | Check formatting without edits. Include diffs in the JSON report. |
+| `castor cs:fix` | Apply the configured formatting rules. |
+| `castor phpstan` | Analyze implementation and tooling code. Optional `--path=bench/src` overrides configured paths. |
+| `castor test` | Run all correctness tests. Optional `--filter=TaskReportsTest` selects tests. |
+| `castor test:sqlite` | Run package SQLite worker and storage tests, with optional `--filter`. |
+| `castor test:broker` | Run protocol, client, and broker tests, with optional `--filter`. |
+| `castor test:bench` | Run benchmark correctness tests, with optional `--filter`. |
+| `castor qa` | Run validation, formatting checks, PHPStan, and tests in that order. No formatting edits. |
+| `castor bench --smoke --workload=roundtrip` | Run a smoke benchmark. Omit `--smoke` for measured runs; omit `--workload` for all workloads. |
 
 QA runs all four checks even when one fails and returns the first nonzero exit code. Performance workloads are not part of QA. Individual tasks preserve tool exit codes. A task-runner exception returns 1 and writes its details to the stderr log.
 
@@ -69,4 +69,4 @@ The benchmark keeps its timestamped captures under `var/bench/`. `var/qa/bench/s
 
 `protected_to_private` is disabled as requested.
 
-`phpstan.neon.dist` uses level 6, strict rules, the PHPUnit extension, and `treatPhpDocTypesAsCertain: false`. It analyzes `src/`, `bench/src/`, Castor tasks, and entry points, but not test files. Castor's extension supplies its context type alias. No baseline, error ignores, or disabled strict rules are configured.
+`phpstan.neon.dist` uses level 6, strict rules, the PHPUnit extension, and `treatPhpDocTypesAsCertain: false`. It analyzes `src/`, `bench/src/`, Castor tasks, and entry points, but not test files. Castor generates the ignored `.castor.stub.php` for symbol discovery; the configuration declares its `ContextData` type alias. No baseline, error ignores, or disabled strict rules are configured.

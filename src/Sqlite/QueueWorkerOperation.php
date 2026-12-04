@@ -45,6 +45,7 @@ class QueueWorkerOperation implements Operation
             QueueStorageOperation::Settle => new OperationResultDTO(Outcome::Commit, ['settlement' => $this->settle(self::integer($parameters, 'id'), self::string($parameters, 'token'), self::string($parameters, 'owner'), self::string($parameters, 'epoch'))->value]),
             QueueStorageOperation::Keepalive => $this->keepalive(self::integer($parameters, 'id'), self::string($parameters, 'token'), self::string($parameters, 'owner'), self::string($parameters, 'epoch'), self::integer($parameters, 'visibility'), self::integer($parameters, 'minimum')),
             QueueStorageOperation::Eligibility => new OperationResultDTO(Outcome::ReadOnly, ['ready_at' => $this->eligibility(self::string($parameters, 'queue'))]),
+            QueueStorageOperation::Drain => new OperationResultDTO(Outcome::ReadOnly, []),
         };
     }
 

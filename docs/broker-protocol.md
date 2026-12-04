@@ -118,7 +118,7 @@ Startup refuses every existing endpoint, including leftover sockets. Shutdown re
 
 Readiness is one JSON `ready` event on stdout after lock acquisition, storage initialization, and socket binding. It contains `event`, `pid`, `storage_execution: "fabpot"`, `synchronous_effective`, `database`, `endpoint`, `max_payload`, and `max_connections`. It does not expose a driver-child PID. The command remains in the foreground; SIGINT and SIGTERM request shutdown.
 
-Normal stop exits zero. Startup failure, observed storage failure, or shutdown-budget exhaustion exits nonzero. Exit zero does not certify that the driver never forced child termination after a close-protocol failure. The broker's drain, escalation, and lock-release rules are defined under [cancellation and budgets](sqlite-worker.md#cancellation-and-budgets).
+Normal stop exits zero. Startup failure, observed serving-storage failure, or shutdown-budget exhaustion outside maintenance exits nonzero. Best-effort maintenance failure or expiry does not change the successful drain’s exit status; the command reports a separate `maintenance` event with its outcome and any error. See [disk reclamation](sqlite-worker.md#shutdown-disk-reclamation) for exact size bounds and lifecycle events. Exit zero does not certify that the driver never forced child termination after a close-protocol failure. The broker's drain, escalation, and lock-release rules are defined under [cancellation and budgets](sqlite-worker.md#cancellation-and-budgets).
 
 ## Client recovery
 

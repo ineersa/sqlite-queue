@@ -162,7 +162,7 @@ Keep the broker in the foreground under a process supervisor. Supervise applicat
 
 ## Stop or restart
 
-Send SIGTERM or SIGINT, or press Ctrl-C in the foreground terminal. Normal stop closes client sockets immediately but lets already-dispatched SQL drain within one shared **five-second** shutdown budget before closing storage. A transaction may finish without its client receiving confirmation.
+Send SIGTERM or SIGINT, or press Ctrl-C in the foreground terminal. Normal stop closes client sockets immediately but lets already-dispatched SQL drain within one shared **five-second** shutdown budget before best-effort disk maintenance and storage close. Maintenance uses only the remaining budget; failure or expiry is reported separately and does not change a successful drain’s exit status. See [disk reclamation](sqlite-worker.md#shutdown-disk-reclamation) for WAL truncation, conditional reclamation, and the extra lifecycle event. A transaction may finish without its client receiving confirmation.
 
 Fatal storage failure or deadline expiry begins storage close immediately, including during an existing graceful drain. Repeated close calls wait for actual cleanup; later cancellation can tighten the existing close budget, not restart it. The broker removes its owned socket and releases lifetime locks only after storage cleanup completes.
 

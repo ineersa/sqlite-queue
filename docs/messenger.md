@@ -29,6 +29,10 @@ Transport construction validates settings but defers connecting until the first 
 
 Normal Messenger configuration creates the required connection owners for you. For direct PHP construction, `Transport` takes a `BrokerConnection` for operations, a `QueueName`, the Messenger serializer, a distinct `BrokerConnection` for notifications, and the absolute endpoint path. Each connection owner receives a closure accepting Amp `Cancellation` and returning a fresh `Client`. Do not give both owners the same client: cancelling a wait must not close the connection needed for settlement.
 
+`Transport::close()` releases both sockets without opening replacements. A closed transport reconnects lazily on its next ordinary operation, matching Symfony's AMQP and Redis transports; this supports reusing the same service after Symfony 8.2 closes receivers when a worker run ends. Repeated close calls are safe. Each old connection owner remains permanently closed: cancellation of an in-flight acquisition also closes any late-returned client, without replacing a newer connection. Failed acquisitions or operations are not automatically retried or replayed; explicit `close()` starts a new lifetime for subsequent use. Heartbeats never acquire connections: a heartbeat without an established operations client does nothing and acquires nothing.
+
+Receipts claimed before close remain bound to the old broker session. They cannot be acknowledged or rejected on the new connection, even through the same transport instance. Unsettled messages remain subject to normal visibility expiry; closing and reconnecting neither transfers a reservation nor confirms an unknown write outcome.
+
 ## Serialization and settlement
 
 The configured Messenger serializer encodes and decodes envelopes. The broker stores opaque bytes and never deserializes application objects. Adapter headers are a JSON object of UTF-8 string values; NUL bytes are preserved. The native PHP serializer in the example is suitable only for trusted messages. Use another Messenger serializer if your application's format or trust boundary requires it.

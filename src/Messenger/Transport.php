@@ -40,6 +40,7 @@ final class Transport implements TransportInterface, CloseableTransportInterface
     private array $keepaliveErrors = [];
     /** @var \WeakMap<DeliveryReceiptStamp, true> Terminal requests end heartbeats before Symfony removes its envelope. */
     private readonly \WeakMap $settledReceipts;
+    private bool $connectionsClosed = false;
 
     /**
      * Owners must acquire distinct broker Clients. Cancelling notification WAIT closes that
@@ -48,10 +49,10 @@ final class Transport implements TransportInterface, CloseableTransportInterface
      * broker socket for shared multi-queue notification waits across transports.
      */
     public function __construct(
-        private readonly BrokerConnection $operations,
+        private BrokerConnection $operations,
         private readonly QueueName $queue,
         private readonly SerializerInterface $serializer,
-        private readonly BrokerConnection $notifications,
+        private BrokerConnection $notifications,
         private readonly string $brokerEndpoint,
     ) {
         $this->settledReceipts = new \WeakMap();
@@ -78,6 +79,7 @@ final class Transport implements TransportInterface, CloseableTransportInterface
     public function get(int $fetchSize = 1): iterable
     {
         $this->throwDeferredKeepaliveError();
+        $this->renewClosedConnections();
         if ($fetchSize < 1) {
             throw new \InvalidArgumentException('fetchSize must be a positive integer.');
         }
@@ -123,7 +125,7 @@ final class Transport implements TransportInterface, CloseableTransportInterface
         }
 
         try {
-            $this->operations->client()->keepaliveSignalSafe(
+            $this->operations->connectedClient()?->keepaliveSignalSafe(
                 $stamp->receipt,
                 $minimum * 1000,
                 function (\Throwable $error): void {
@@ -143,6 +145,7 @@ final class Transport implements TransportInterface, CloseableTransportInterface
     public function send(Envelope $envelope): Envelope
     {
         $this->throwDeferredKeepaliveError();
+        $this->renewClosedConnections();
         $envelope = $envelope
             ->withoutAll(DeliveryReceiptStamp::class)
             ->withoutAll(TransportMessageIdStamp::class);
@@ -173,6 +176,7 @@ final class Transport implements TransportInterface, CloseableTransportInterface
     public function wait(int $timeoutMilliseconds, Cancellation $cancellation): bool
     {
         $this->throwDeferredKeepaliveError();
+        $this->renewClosedConnections();
         try {
             return $this->notifications->client($cancellation)->wait($this->queue->value, $timeoutMilliseconds, $cancellation);
         } catch (CancelledException $error) {
@@ -192,6 +196,7 @@ final class Transport implements TransportInterface, CloseableTransportInterface
     public function waitAny(array $queues, int $timeoutMilliseconds, Cancellation $cancellation): bool
     {
         $this->throwDeferredKeepaliveError();
+        $this->renewClosedConnections();
         try {
             return $this->notifications->client($cancellation)->waitAny($queues, $timeoutMilliseconds, $cancellation);
         } catch (CancelledException $error) {
@@ -213,12 +218,25 @@ final class Transport implements TransportInterface, CloseableTransportInterface
 
     public function close(): void
     {
+        $notifications = $this->notifications;
+        $operations = $this->operations;
+        $this->connectionsClosed = true;
         try {
-            $this->notifications->close();
+            $notifications->close();
         } finally {
-            $this->operations->close();
+            $operations->close();
         }
         $this->throwDeferredKeepaliveError();
+    }
+
+    private function renewClosedConnections(): void
+    {
+        if (!$this->connectionsClosed) {
+            return;
+        }
+        $this->operations = $this->operations->fresh();
+        $this->notifications = $this->notifications->fresh();
+        $this->connectionsClosed = false;
     }
 
     private function throwDeferredKeepaliveError(): void
@@ -234,6 +252,7 @@ final class Transport implements TransportInterface, CloseableTransportInterface
     {
         $stamp = $this->receiptStamp($envelope);
         $this->throwDeferredKeepaliveError();
+        $this->renewClosedConnections();
         $this->settledReceipts[$stamp] = true;
 
         try {

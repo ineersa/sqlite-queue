@@ -13,7 +13,7 @@ These are benchmark requirements, not a Linux requirement for the package's Unix
 Install dependencies with `composer install`, then run:
 
 ```sh
-	XDEBUG_MODE=off vendor/bin/castor bench --smoke --workload=concurrent
+	XDEBUG_MODE=off castor bench --smoke --workload=concurrent
 ```
 
 Smoke checks wiring, payload validation, accounting, and owned-process cleanup with small cohorts. It is not performance evidence.
@@ -36,13 +36,13 @@ Time-based workloads default to 60 seconds per backend, about two minutes plus s
 `--synchronous=normal|full` selects the same WAL synchronous mode for both backends, defaulting to NORMAL. Owning connections confirm the effective mode. NORMAL can lose recent commits after OS failure or power loss; do not combine NORMAL and FULL results.
 
 ```sh
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=roundtrip --duration=60 --synchronous=normal
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=roundtrip --duration=60 --synchronous=full
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=concurrent --synchronous=normal
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=application --duration=60
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=idle --duration=60
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=multi-queue --polling-ms=1000
-	XDEBUG_MODE=off vendor/bin/castor bench --workload=retention
+	XDEBUG_MODE=off castor bench --workload=roundtrip --duration=60 --synchronous=normal
+	XDEBUG_MODE=off castor bench --workload=roundtrip --duration=60 --synchronous=full
+	XDEBUG_MODE=off castor bench --workload=concurrent --synchronous=normal
+	XDEBUG_MODE=off castor bench --workload=application --duration=60
+	XDEBUG_MODE=off castor bench --workload=idle --duration=60
+	XDEBUG_MODE=off castor bench --workload=multi-queue --polling-ms=1000
+	XDEBUG_MODE=off castor bench --workload=retention
 ```
 
 The supported controls are `--workload`, `--smoke`, `--duration`, `--synchronous`, and `--polling-ms`. There is no repetition, calibration, or pipeline-depth option. Commit source changes before publishing measurements so the manifest revision identifies the measured code. Run one command at a time without competing builds or benchmarks. Preserve failures rather than retrying until green.

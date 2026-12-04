@@ -5,9 +5,11 @@ declare(strict_types=1);
 namespace Ineersa\SqliteQueue\Tests\Messenger;
 
 use Amp\Cancellation;
+use Amp\CancelledException;
 use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Amp\Future;
+use Amp\NullCancellation;
 use Amp\TimeoutCancellation;
 use Ineersa\SqliteQueue\Broker\Broker;
 use Ineersa\SqliteQueue\Broker\BrokerFactory;
@@ -575,7 +577,7 @@ final class TransportTest extends TestCase
                     while (null !== $cause->getPrevious()) {
                         $cause = $cause->getPrevious();
                     }
-                    $this->assertInstanceOf(\Amp\CancelledException::class, $cause);
+                    $this->assertInstanceOf(CancelledException::class, $cause);
                 }
                 $this->assertTrue($peer->await(new TimeoutCancellation(self::PROBE_SAFETY_SECONDS)), 'Cancelling acquisition must close its socket.');
                 $transport->ack($envelopes[0]);
@@ -643,6 +645,135 @@ final class TransportTest extends TestCase
             } catch (LogicException $error) {
                 $this->assertStringContainsString(DeliveryReceiptStamp::class, $error->getMessage());
             }
+        });
+    }
+
+    public function testCloseTwiceDoesNotAcquireConnections(): void
+    {
+        $connect = static function (Cancellation $cancellation): Client {
+            throw new \LogicException('Closing must not connect.');
+        };
+        $transport = new Transport(new BrokerConnection($connect), new QueueName('jobs'), new PhpSerializer(), new BrokerConnection($connect), '/unused.sock');
+        $transport->close();
+        $transport->close();
+        $this->assertSame('jobs', $transport->queueName());
+    }
+
+    public function testUseAfterCloseReopensOperationsAndNotifications(): void
+    {
+        $this->runAsync(function (): void {
+            $this->startBroker();
+            $transport = $this->transport();
+            foreach (['before', 'after'] as $body) {
+                $transport->send(new Envelope(new TransportProbeMessage($body)));
+                $this->assertTrue($transport->wait(self::PROBE_SAFETY_SECONDS * 1000, new NullCancellation()));
+                $messages = iterator_to_array($transport->get());
+                $this->assertCount(1, $messages);
+                $this->assertSame($body, $messages[0]->getMessage()->body);
+                $transport->ack($messages[0]);
+                $connections = \count($this->clients);
+                $transport->close();
+                $transport->close();
+                $this->assertCount($connections, $this->clients, 'Close must not acquire replacement clients.');
+            }
+            $this->assertCount(4, $this->clients, 'Both operation and notification clients need fresh lifetimes.');
+        });
+    }
+
+    public function testReceiptsFromBeforeCloseCannotBeSettledAfterReconnection(): void
+    {
+        $this->runAsync(function (): void {
+            $this->startBroker();
+            $transport = $this->transport();
+            $transport->send(new Envelope(new TransportProbeMessage('ack')));
+            $transport->send(new Envelope(new TransportProbeMessage('reject')));
+            $first = iterator_to_array($transport->get())[0];
+            $second = iterator_to_array($transport->get())[0];
+            $transport->close();
+            foreach ([static fn () => $transport->ack($first), static fn () => $transport->reject($second)] as $settle) {
+                try {
+                    $settle();
+                    $this->fail('An old connection receipt must not settle on a new connection.');
+                } catch (TransportException $error) {
+                    $this->assertSame('The delivery receipt is no longer valid.', $error->getMessage());
+                }
+            }
+            $this->assertCount(2, $this->clients, 'Both failed settlements use one new connection, without retries.');
+        });
+    }
+
+    public function testCloseDuringAcquisitionCannotReplaceTheNewConnectionWithALateClient(): void
+    {
+        $this->runAsync(function (): void {
+            $this->startBroker();
+            $entered = new DeferredFuture();
+            $release = new DeferredFuture();
+            $attempts = 0;
+            $operations = new BrokerConnection(function (Cancellation $cancellation) use ($entered, $release, &$attempts): Client {
+                ++$attempts;
+                // Deliberately ignore acquisition cancellation and hold the first return.
+                $client = $this->connectClient();
+                if (1 === $attempts) {
+                    $entered->complete();
+                    $release->getFuture()->await(new TimeoutCancellation(self::PROBE_SAFETY_SECONDS));
+                }
+
+                return $client;
+            });
+            $transport = new Transport($operations, new QueueName('jobs'), new PhpSerializer(), $this->connection($this->endpoint), $this->endpoint);
+            $pending = async(static fn (): array => iterator_to_array($transport->get()));
+            $pending->ignore();
+            try {
+                $entered->getFuture()->await(new TimeoutCancellation(self::PROBE_SAFETY_SECONDS));
+                $transport->close();
+                $this->assertSame([], iterator_to_array($transport->get()));
+                $this->assertSame(2, $attempts);
+            } finally {
+                $release->complete();
+            }
+            try {
+                $pending->await(new TimeoutCancellation(self::PROBE_SAFETY_SECONDS));
+                $this->fail('The old acquisition must remain cancelled.');
+            } catch (CancelledException $error) {
+                $this->assertNotInstanceOf(\Amp\TimeoutException::class, $error->getPrevious());
+                $this->assertTrue($pending->isComplete(), 'Cancellation must finish the old operation, not hit the safety timeout.');
+            }
+            try {
+                $this->clients[0]->receive('jobs');
+                $this->fail('The late client must be closed.');
+            } catch (ClientTransportException $error) {
+                $this->assertStringContainsString('closed', $error->getMessage());
+            }
+            $transport->send(new Envelope(new TransportProbeMessage('new lifetime')));
+            $messages = iterator_to_array($transport->get());
+            $this->assertCount(1, $messages);
+            $transport->ack($messages[0]);
+            $this->assertSame(2, $attempts, 'Late cleanup must not clobber or reacquire the new client.');
+            $transport->close();
+        });
+    }
+
+    public function testStaleHeartbeatNeverAcquiresOrPoisonsANewOperationsConnection(): void
+    {
+        $this->runAsync(function (): void {
+            $this->startBroker();
+            $transport = $this->transport();
+            $transport->send(new Envelope(new TransportProbeMessage('old receipt')));
+            $old = iterator_to_array($transport->get())[0];
+            $transport->send(new Envelope(new TransportProbeMessage('next lifetime')));
+            $transport->close();
+            $connections = \count($this->clients);
+            $transport->keepalive($old);
+            $this->assertCount($connections, $this->clients, 'A tick on a closed owner does nothing.');
+            $this->assertTrue($transport->wait(self::PROBE_SAFETY_SECONDS * 1000, new NullCancellation()));
+            $connections = \count($this->clients);
+            $transport->keepalive($old);
+            $this->assertCount($connections, $this->clients, 'A tick on a fresh unacquired owner does nothing.');
+            $messages = iterator_to_array($transport->get());
+            $this->assertCount(1, $messages);
+            $transport->ack($messages[0]);
+            $this->assertCount($connections + 1, $this->clients);
+            $transport->close();
         });
     }
 

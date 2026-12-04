@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ineersa\SqliteQueue\Sqlite;
 
 use Amp\Cancellation;
+use Amp\CancelledException;
 use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Fabpot\Amp\Sqlite\SqliteConfig;
@@ -19,6 +20,7 @@ use Fabpot\Amp\Sqlite\Worker\Operation;
 use Fabpot\Amp\Sqlite\Worker\OperationExecutor;
 use Fabpot\Amp\Sqlite\Worker\Outcome;
 use Ineersa\SqliteQueue\Protocol\ProtocolLimits;
+use Ineersa\SqliteQueue\Sqlite\DTO\MaintenanceResultDTO;
 
 use function Amp\async;
 
@@ -27,6 +29,9 @@ final class SqliteQueueStorage
 {
     private const int BUSY_TIMEOUT_MILLISECONDS = 5_000;
     private const int WAL_AUTOCHECKPOINT_PAGES = 1_000;
+    private const int MINIMUM_RECLAIMABLE_BYTES = 1_048_576;
+    /** Vacuum only when at least one quarter of the database is free. */
+    private const int FREE_PAGE_RATIO_DENOMINATOR = 4;
     private const string SQLITE_MINIMUM_VERSION = '3.31.0';
     private bool $closeStarted = false;
     /** @var DeferredFuture<void> Completion of the first close, including driver cleanup. */
@@ -240,6 +245,48 @@ final class SqliteQueueStorage
         return $readyAt;
     }
 
+    /**
+     * Best effort, only after the broker has drained users while holding its lifetime locks.
+     * Releases executor ownership permanently; callers must close storage afterwards.
+     */
+    public function maintain(Cancellation $cancellation): MaintenanceResultDTO
+    {
+        try {
+            $cancellation->throwIfRequested();
+            $maintenance = async(function () use ($cancellation): MaintenanceResultDTO {
+                // A cancelled WAIT can leave its notifier lookup dispatched. Queue a serial
+                // barrier before releasing executor ownership, only on this shutdown path.
+                $drained = $this->executor->run(QueueWorkerProtocol::OPERATION_NAME, ['operation' => QueueStorageOperation::Drain->value], Mode::ReadOnly);
+                $this->requireOutcome($drained, Outcome::ReadOnly, 'Storage drain');
+                $cancellation->throwIfRequested();
+                $this->executor->close();
+                if (0 !== self::scalar($this->connection, 'PRAGMA wal_checkpoint(TRUNCATE)')) {
+                    return new MaintenanceResultDTO(MaintenanceOutcomeEnum::Busy, null);
+                }
+                $pageSize = (int) self::scalar($this->connection, 'PRAGMA page_size');
+                $pages = (int) self::scalar($this->connection, 'PRAGMA page_count');
+                $freePages = (int) self::scalar($this->connection, 'PRAGMA freelist_count');
+                if ($freePages * $pageSize < self::MINIMUM_RECLAIMABLE_BYTES || $freePages * self::FREE_PAGE_RATIO_DENOMINATOR < $pages) {
+                    return new MaintenanceResultDTO(MaintenanceOutcomeEnum::SkippedBelowThreshold, null);
+                }
+                $cancellation->throwIfRequested();
+                $this->connection->query('VACUUM')->close();
+                if (0 !== self::scalar($this->connection, 'PRAGMA wal_checkpoint(TRUNCATE)')) {
+                    return new MaintenanceResultDTO(MaintenanceOutcomeEnum::Busy, null);
+                }
+
+                return new MaintenanceResultDTO(MaintenanceOutcomeEnum::Completed, null);
+            });
+            $maintenance->ignore();
+
+            return $maintenance->await($cancellation);
+        } catch (\Throwable $error) {
+            $diagnostic = $error instanceof CancelledException ? ($error->getPrevious() ?? $error) : $error;
+
+            return new MaintenanceResultDTO($cancellation->isRequested() ? MaintenanceOutcomeEnum::DeadlineReached : MaintenanceOutcomeEnum::Failed, $diagnostic->getMessage());
+        }
+    }
+
     /** Null adds no caller budget. Later cancellation tightens the existing close; all callers await cleanup. */
     public function close(?Cancellation $cancellation = null): void
     {
@@ -324,6 +371,9 @@ final class SqliteQueueStorage
         return $result;
     }
 
+    /** SQLite reads mutable state; checkpoint pragmas also change it.
+     * @phpstan-impure
+     */
     private static function scalar(SqliteWorkerOperationConnection $connection, string $sql): mixed
     {
         $result = $connection->query($sql);

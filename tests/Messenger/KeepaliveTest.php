@@ -442,8 +442,11 @@ final class KeepaliveTest extends TestCase
         $client = Client::connect($endpoint);
         $this->resources[] = [$client, $peer, $directory, $errors];
         $this->assertSame(Operation::Hello->value, $this->packet($reader)['op']);
+        $operations = new BrokerConnection(static fn (Cancellation $cancellation): Client => $client);
+        // A real delivery has an acquired owner; keepalive never acquires one.
+        $operations->client();
         $transport = new Transport(
-            new BrokerConnection(static fn (Cancellation $cancellation): Client => $client),
+            $operations,
             new QueueName('jobs'),
             new PhpSerializer(),
             new BrokerConnection(static fn (Cancellation $cancellation): Client => throw new \LogicException('Keepalive must not acquire the notification socket.')),

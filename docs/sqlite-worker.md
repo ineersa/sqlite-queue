@@ -24,6 +24,8 @@ Readiness reports `storage_execution: "fabpot"` and the effective synchronous mo
 
 ## Connection configuration
 
+The package requires `amphp/process ^2.1.2`, including for downstream installs. Version 2.1.0 could close a process-exit pipe while retaining its disabled event-loop watcher. After descriptor reuse, destroying the old handle could suppress a newer process's readiness notifications under libuv, leaving `join()` waiting even though the child had exited. This affects long-lived embedded applications, not just tests. Upstream fixed the watcher lifetime in [amphp/process #85](https://github.com/amphp/process/pull/85); the minimum includes the follow-up wrapper-process fixes through 2.1.2.
+
 | Setting | Standard storage configuration |
 | --- | --- |
 | Database | File-backed; in-memory storage is rejected. |
@@ -54,7 +56,7 @@ These bounds have different owners. Neither a long handler nor a long reservatio
 | SQLite busy timeout | 5,000 milliseconds | SQLite lock contention, not a whole-operation deadline. |
 | Broker storage startup | 10 seconds overall | One deadline for connection acquisition, configuration readback, and schema initialization. |
 | Broker storage operation | 10 seconds per operation | SEND, RECEIVE, ACK, REJECT, KEEPALIVE, and notifier eligibility lookups, including serial ownership waiting and worker reply. |
-| Broker shutdown | 5 seconds shared | Starts at the first stop request; covers graceful draining and driver close. |
+| Broker shutdown | 5 seconds shared | Starts at the first stop request; covers graceful draining, best-effort maintenance, and driver close. |
 | Driver close ceiling | 5 seconds | Driver cleanup, additionally constrained by the supplied cancellation. It does not renew the broker's budget. |
 
 `BrokerFactory::storageOperationTimeoutSeconds` configures both the startup storage deadline and individual storage-operation deadlines. It must be positive and finite. There is no corresponding broker CLI option. Lock acquisition and socket binding are outside the startup **storage** timer.
@@ -63,7 +65,7 @@ WAIT/WAIT_ANY durations, established-session idle time, and handler execution ar
 
 ### Shutdown and escalation
 
-Normal stop closes admissions and client sockets, then lets already-dispatched storage work drain within the original shared budget. Closing a socket does not itself cancel dispatched SQL. After draining, storage closes before endpoint removal and lifetime-lock release.
+Normal stop closes admissions and client sockets, then lets already-dispatched storage work drain within the original shared budget. Closing a socket does not itself cancel dispatched SQL. After a healthy drain, best-effort disk maintenance uses only the remaining budget. Storage then closes before endpoint removal and lifetime-lock release. Maintenance failure or deadline expiry is reported separately and does not change the successful drain's exit status.
 
 A storage failure or operation-deadline expiry is fatal: it starts storage close immediately, even during an existing graceful drain. Exhausting the shared shutdown budget also forces that escalation. The driver prevents queued callers from starting new work on the failed connection and terminates an unresponsive child. No separate error-frame write delays fatal storage shutdown.
 
@@ -72,6 +74,20 @@ Storage distinguishes close-started from close-completed. All close callers awai
 Driver close can force termination after a close-protocol failure without reporting that failure to the broker. Exit zero therefore does not certify that every driver shutdown was graceful. Use an external supervisor for a hard process-exit deadline and cleanup of the process group after an abrupt broker exit.
 
 For cancellation, mutation uncertainty, and explicit recovery, use the shared [uncertain-operation contract](contracts.md#uncertain-operations-and-cancellation).
+
+**Known upstream limit:** in the locked `amphp/parallel` 2.4.0, `vendor/amphp/parallel/src/Context/ProcessContext.php:284–288`, `join($cancellation)` passes cancellation to `receiveExitResult()` but not to the subsequent `$this->process->join()`. The final process-exit wait is therefore not independently cancellable through that API. Updating `amphp/process` fixes the lost-notification defect above, not this separate cancellation gap. This package does not patch or bypass that join; shutdown budgets do not replace an external hard process-exit deadline.
+
+## Shutdown disk reclamation
+
+After a healthy client drain, while still holding its lifetime locks, the broker submits a shutdown-only no-op through the serial executor. This waits behind any already-dispatched notifier lookup before releasing executor ownership; it uses the remaining shutdown budget, not a new deadline. It then uses the same driver's SQLite connection for `PRAGMA wal_checkpoint(TRUNCATE)`. If the free list contains **at least 1 MiB and at least 25% of all database pages**, it runs `VACUUM`, then checkpoints with `TRUNCATE` again because vacuuming writes to the WAL. Smaller free lists are retained for reuse. There is no maintenance work per message, no change to synchronous mode or the 1,000-page automatic checkpoint, and no `journal_size_limit` (which would not impose a hard running WAL-size cap).
+
+After `completed` maintenance, the WAL is absent or zero-length and the free list is zero. After `skipped_below_threshold`, checkpointing still completed: the WAL is absent or zero-length and free bytes are less than `max(1 MiB, database bytes / 4)`. These bounds concern allocated SQLite pages, including schema, indexes and partially filled pages, not just payload bytes. `busy`, `failed`, `deadline_reached` and `not_attempted` promise no file-size bound. Maintenance failures do not change a successful drain's exit status; data remains subject to the unchanged durability guarantees below.
+
+Existing databases, including `auto_vacuum=NONE`, need no migration. Conditional `VACUUM` avoids introducing auto-vacuum pointer-map work on mutations. It preserves queued rows, IDs, payloads, headers, delays and reservation fields. It rewrites the database and can require free disk space of up to about twice the original database size. Insufficient space produces a reported maintenance failure; SQLite leaves the data intact. Large queues may exceed the remaining shutdown budget. No size-based time prediction is made: an already-expired budget skips maintenance, otherwise it uses only the remaining budget. Interrupted vacuuming is recovered atomically by SQLite. Abrupt termination skips maintenance; the next successful clean shutdown can reclaim the space.
+
+Lifetime locks exclude other cooperating brokers; the driver's child is the process that actually opens SQLite. Clients use the broker socket, not the database. **Do not access the database directly while a broker owns it.** Arbitrary SQLite tools and direct storage users do not honor these advisory locks. A checkpoint reporting busy is reported as incomplete maintenance, not success; SQLite's own locking continues to protect data.
+
+The foreground command emits JSON lifecycle events: `ready` once before serving, `maintenance` after shutdown work, then `stopped` with the exit code. Exceptions instead emit `failed` on stderr. The maintenance event has an `outcome` (`completed`, `skipped_below_threshold`, `busy`, `failed`, `deadline_reached`, or `not_attempted`) and an `error` containing the actual exception message when present. Busy, failed and deadline diagnostics go to stderr; other maintenance outcomes go to stdout. Consumers must select events by `event`, not assume every line after readiness is `stopped`. Embedded callers can inspect `Broker::maintenanceResult()` after `run()`; the readiness callback is unchanged. Fatal/startup-failure paths do not perform maintenance.
 
 ## Durability
 

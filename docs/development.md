@@ -10,33 +10,33 @@ From the repository root:
 	composer install
 ```
 
-Install the locked dependencies rather than updating them as part of an unrelated change. The task runner is `vendor/bin/castor`; Composer scripts are not used for QA.
+Install the locked dependencies rather than updating them as part of an unrelated change. Use the global `castor` prerequisite documented in [AGENTS.md](../AGENTS.md); Castor is not installed by Composer. Composer scripts are not used for QA.
 
 ## Run the checks
 
 Apply formatting, then run all checks:
 
 ```sh
-	env -u HATFIELD_SESSION_ID XDEBUG_MODE=off vendor/bin/castor cs:fix
-	env -u HATFIELD_SESSION_ID XDEBUG_MODE=off vendor/bin/castor qa
+	env -u HATFIELD_SESSION_ID castor cs:fix
+	env -u HATFIELD_SESSION_ID castor qa
 ```
 
 `qa` runs Composer validation, formatting checks, PHPStan, and correctness tests. It runs every check even when an earlier one fails, then returns the first nonzero exit code. It does not run performance workloads or change formatting.
 
-Unsetting `HATFIELD_SESSION_ID` gives disposable test children a separate environment. Worker-termination regressions skip when that variable is present or the tests run as root. Disabling Xdebug keeps ordinary correctness runs separate from profiling.
+Unsetting `HATFIELD_SESSION_ID` gives disposable test children a separate environment. Worker-termination regressions in `StorageDeadlineTest` skip when that variable is present or the tests run as root; report skips by class and run those cases in an owned, untagged invocation. Correctness checks also run with Xdebug develop mode enabled; do not disable it to hide timer-lifetime failures. Disable Xdebug for performance measurements as described in the benchmark guide.
 
 Use focused tasks while changing one component:
 
 | Command | Scope |
 | --- | --- |
-| `vendor/bin/castor cs:check` | Check formatting without edits. |
-| `vendor/bin/castor phpstan` | Analyze implementation and tooling. |
-| `vendor/bin/castor test --filter=StorageDeadlineTest` | Select tests by name. |
-| `vendor/bin/castor test:sqlite` | Queue engine and storage tests. |
-| `vendor/bin/castor test:broker` | Protocol, client, and broker tests. |
-| `vendor/bin/castor test:bench` | Benchmark correctness tests, not performance measurements. |
+| `castor cs:check` | Check formatting without edits. |
+| `castor phpstan` | Analyze implementation and tooling. |
+| `castor test --filter=StorageDeadlineTest` | Select tests by name. |
+| `castor test:sqlite` | Queue engine and storage tests. |
+| `castor test:broker` | Protocol, client, and broker tests. |
+| `castor test:bench` | Benchmark correctness tests, not performance measurements. |
 
-Use the same environment prefix for focused test commands. `vendor/bin/castor test:flex` separately installs the package into a no-dev Flex application; it needs network access and is not part of ordinary QA.
+Use the same environment prefix for focused test commands. `castor test:flex` separately installs the package into a no-dev Flex application; it needs network access and is not part of ordinary QA.
 
 ## Read reports
 

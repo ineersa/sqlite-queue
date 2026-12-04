@@ -45,13 +45,13 @@ The lifetime locks use persistent sidecar files. **Never delete lock sidecars**,
 
 ## Shutdown and deadlines
 
-Normal broker stop closes client sockets immediately, then drains already-dispatched SQL within the shared five-second shutdown budget before closing storage. A healthy transaction can commit even though its client has disconnected and received no confirmation.
+Normal broker stop closes client sockets immediately, then drains already-dispatched SQL within the shared five-second shutdown budget before best-effort disk maintenance and storage close. Maintenance uses only the remaining budget and reports its outcome separately; failure or expiry does not change a successful drain’s exit status. A healthy transaction can commit even though its client has disconnected and received no confirmation.
 
 Storage failure or expiry of the ten-second storage-operation deadline is fatal. It stops service and starts driver close immediately, including during a graceful drain. Expiry does not prove that a write rolled back. Neither the broker nor adapter automatically retries it.
 
 Repeated close calls await one actual driver cleanup. A later caller's cancellation can tighten the existing close to the original shutdown budget; it cannot restart close or grant a new budget. The broker retains its socket ownership and lifetime locks until storage cleanup completes. Use the supervisor for a hard process-tree termination deadline.
 
-Normal stop removes the owned socket and preserves the database. A nonzero exit can indicate startup failure, observed storage failure or exhausted shutdown budget. An exit code of zero does not certify that the driver completed its graceful close protocol; it may have needed forced child termination internally. Capture diagnostics and supervise the whole process tree. See [driver cancellation and budgets](sqlite-worker.md#cancellation-and-budgets).
+Normal stop removes the owned socket and preserves the database. A nonzero exit can indicate startup failure, observed storage failure or exhausted shutdown budget outside maintenance. An exit code of zero does not certify that the driver completed its graceful close protocol; it may have needed forced child termination internally. Capture diagnostics and supervise the whole process tree. See [driver cancellation and budgets](sqlite-worker.md#cancellation-and-budgets).
 
 ## Recover after broker or consumer failure
 
@@ -96,6 +96,8 @@ Budget disk space for the main database, its `-wal` and `-shm` companions, and r
 A growing backlog needs consumer or application investigation: handler latency, errors, stalled downstream services, or insufficient processing capacity. The package does not provide a queue administration CLI, built-in backlog metrics or a purge API. Build application observability around stable message identifiers and completion state. If you inspect storage, use the documented [schema](queue-engine.md#schema-and-ordering) and avoid interfering with active transactions.
 
 WAL growth can reflect sustained writes or readers holding snapshots. Avoid leaving ad hoc database readers open for long periods. Investigate persistent growth rather than deleting WAL files or changing checkpoint settings as an incident reflex. Do not run maintenance writes against a database the broker owns. Plan invasive maintenance during a controlled outage.
+
+A healthy broker shutdown attempts WAL truncation and reclaims database pages when at least 1 MiB and 25% of all pages are free. This also handles pre-existing databases without migration. Inspect the `maintenance` event: only completed or below-threshold maintenance promises a zero-length or absent WAL; busy, failed, expired or unattempted maintenance promises no size bound. Reclamation can require temporary free disk space of up to about twice the database size and shares the original shutdown deadline. Abrupt termination skips it. See [shutdown disk reclamation](sqlite-worker.md#shutdown-disk-reclamation) for exact bounds and outcomes; never delete a remaining WAL as a substitute.
 
 Decide whether NORMAL's power-loss risk is acceptable. It can lose a confirmed send, so it does not promise at-least-once delivery across an OS crash or power failure. It can also lose a confirmed settlement, leading to repeat handling. FULL is stronger when storage honors synchronization, but cannot make application effects exactly once. See [storage and durability](contracts.md#storage-and-durability).
 
