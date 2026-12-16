@@ -7,19 +7,19 @@
         {
             "type": "path",
             "url": "/home/ineersa/projects/agent-core/.hatfield/extensions/observational-memory"
-        },
-        {
-            "type": "path",
-            "url": "/home/ineersa/projects/agent-core/.hatfield/extensions/jbcontext"
         }
     ],
     "require": {
         "ineersa/hatfield-ext-observational-memory": "@dev",
-        "ineersa/hatfield-ext-jbcontext": "@dev"
+        "ineersa/hatfield-ext-task-workflow": "*"
     },
     "minimum-stability": "dev",
     "prefer-stable": true,
     "config": {
-        "prepend-autoloader": false
+        "prepend-autoloader": false,
+        "allow-plugins": {
+            "php-http/discovery": true
+        },
+        "autoloader-suffix": "HatfieldExt3128e73ac53af3565477d285fa64c4e244f7ef95fa192a4a1c886205bfae1b3b"
     }
 }
