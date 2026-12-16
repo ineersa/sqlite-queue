@@ -9,6 +9,7 @@ use Amp\CancelledException;
 use Amp\DeferredCancellation;
 use Amp\DeferredFuture;
 use Fabpot\Amp\Sqlite\SqliteConfig;
+use Fabpot\Amp\Sqlite\SqliteConnectionException;
 use Fabpot\Amp\Sqlite\SqliteConnector;
 use Fabpot\Amp\Sqlite\SqliteJournalMode;
 use Fabpot\Amp\Sqlite\SqliteSynchronousMode as DriverSynchronousMode;
@@ -29,25 +30,44 @@ final class SqliteQueueStorage
 {
     private const int BUSY_TIMEOUT_MILLISECONDS = 5_000;
     private const int PAGE_SIZE_BYTES = 1_024;
-    private const string SECURE_DELETE_MODE = 'FAST';
+    private const int LEGACY_PAGE_SIZE_BYTES = 4_096;
+    private const int SECURE_DELETE_PRAGMA_ON = 1;
+    private const int SECURE_DELETE_PRAGMA_FAST = 2;
+    private const string SECURE_DELETE_PRAGMA_FAST_VALUE = 'FAST';
     /** Keeps the WAL autocheckpoint threshold at ~4 MiB across page sizes (4,000 pages at 1 KiB; 1,000 pages on legacy 4 KiB databases). */
     private const int WAL_AUTOCHECKPOINT_BYTES = 4_096_000;
     private const int MINIMUM_RECLAIMABLE_BYTES = 1_048_576;
     /** Vacuum only when at least one quarter of the database is free. */
     private const int FREE_PAGE_RATIO_DENOMINATOR = 4;
     private const string SQLITE_MINIMUM_VERSION = '3.31.0';
+    /** @var list<string> Sorted column set required before rewriting a legacy 4,096-byte queue database. */
+    private const array EXPECTED_QUEUE_COLUMNS = [
+        'available_at',
+        'body',
+        'broker_epoch',
+        'headers',
+        'id',
+        'owner_id',
+        'queue',
+        'reservation_token',
+        'reserved_until',
+    ];
     private bool $closeStarted = false;
     /** @var DeferredFuture<void> Completion of the first close, including driver cleanup. */
     private readonly DeferredFuture $closeCompletion;
     /** Every close caller may tighten the one driver close's budget. */
     private readonly DeferredCancellation $closeCancellation;
 
-    /** @param array{journal_mode: string, synchronous: string, busy_timeout: int, wal_autocheckpoint: int, sqlite_version: string} $configuration */
+    /**
+     * @param array{journal_mode: string, synchronous: string, busy_timeout: int, wal_autocheckpoint: int, sqlite_version: string} $configuration
+     * @param ?string                                                                                                              $startupWarning non-null only when automatic broker startup page-size conversion was deferred after a recoverable error
+     */
     private function __construct(
         private readonly SqliteWorkerOperationConnection $connection,
         private readonly OperationExecutor $executor,
         private readonly array $configuration,
         private readonly ProtocolLimits $limits,
+        private readonly ?string $startupWarning,
     ) {
         $this->closeCompletion = new DeferredFuture();
         $this->closeCompletion->getFuture()->ignore();
@@ -68,31 +88,39 @@ final class SqliteQueueStorage
         ?ProtocolLimits $limits = null,
         // Ordinary callers keep the driver's default ProcessContextFactory isolation without constructing the connector.
         SqliteConnector $connector = new SqliteConnector(),
+        SqliteSecureDeleteMode $secureDelete = SqliteSecureDeleteMode::Fast,
     ): self {
-        if ('' === $path || ':memory:' === $path) {
-            throw new \InvalidArgumentException('Queue storage requires a database file path.');
-        }
-        $limits ??= ProtocolLimits::defaults();
-        $config = (new SqliteConfig($path))
-            ->withJournalMode(SqliteJournalMode::Wal)
-            ->withSynchronousMode(match ($synchronous) {
-                SqliteSynchronousMode::Normal => DriverSynchronousMode::Normal,
-                SqliteSynchronousMode::Full => DriverSynchronousMode::Full,
-            })
-            ->withTransactionMode(SqliteTransactionMode::Immediate)
-            ->withBusyTimeout(self::BUSY_TIMEOUT_MILLISECONDS)
-            ->withPragma('page_size', self::PAGE_SIZE_BYTES)
-            ->withPragma('secure_delete', self::SECURE_DELETE_MODE)
-            ->withPragma('wal_autocheckpoint', self::walAutocheckpointPages(self::PAGE_SIZE_BYTES))
-            ->withWorkerOperations([QueueWorkerProtocol::OPERATION_NAME => $workerOperation]);
+        return self::openConfigured($path, $synchronous, $cancellation, $workerOperation, $limits ?? ProtocolLimits::defaults(), $connector, $secureDelete, false);
+    }
 
-        return self::initializeConnection($connector->connect($config, $cancellation), $synchronous, $cancellation, $limits, true);
+    /**
+     * Opens storage for the broker under its lifetime locks, converting eligible legacy 4,096-byte queue databases to 1,024-byte pages before readiness.
+     *
+     * @internal
+     *
+     * @param class-string<Operation> $workerOperation
+     */
+    public static function openForBroker(
+        string $path,
+        SqliteSynchronousMode $synchronous,
+        ?Cancellation $cancellation,
+        string $workerOperation,
+        ProtocolLimits $limits,
+        SqliteConnector $connector,
+        SqliteSecureDeleteMode $secureDelete,
+    ): self {
+        return self::openConfigured($path, $synchronous, $cancellation, $workerOperation, $limits, $connector, $secureDelete, true);
     }
 
     /** Transfers an acquired connection. Optional cancellation also bounds readback/schema initialization. */
     public static function fromConnection(SqliteWorkerOperationConnection $connection, SqliteSynchronousMode $synchronous, ?Cancellation $cancellation = null, ?ProtocolLimits $limits = null): self
     {
-        return self::initializeConnection($connection, $synchronous, $cancellation, $limits ?? ProtocolLimits::defaults(), false);
+        return self::initializeConnection($connection, $synchronous, $cancellation, $limits ?? ProtocolLimits::defaults(), null, false);
+    }
+
+    public function startupWarning(): ?string
+    {
+        return $this->startupWarning;
     }
 
     public function protocolLimits(): ProtocolLimits
@@ -339,36 +367,84 @@ final class SqliteQueueStorage
         return $result;
     }
 
+    /**
+     * @param class-string<Operation> $workerOperation
+     */
+    private static function openConfigured(
+        string $path,
+        SqliteSynchronousMode $synchronous,
+        ?Cancellation $cancellation,
+        string $workerOperation,
+        ProtocolLimits $limits,
+        SqliteConnector $connector,
+        SqliteSecureDeleteMode $secureDelete,
+        bool $migrateLegacyPageSize,
+    ): self {
+        if ('' === $path || ':memory:' === $path) {
+            throw new \InvalidArgumentException('Queue storage requires a database file path.');
+        }
+        $config = (new SqliteConfig($path))
+            ->withJournalMode(SqliteJournalMode::Wal)
+            ->withSynchronousMode(match ($synchronous) {
+                SqliteSynchronousMode::Normal => DriverSynchronousMode::Normal,
+                SqliteSynchronousMode::Full => DriverSynchronousMode::Full,
+            })
+            ->withTransactionMode(SqliteTransactionMode::Immediate)
+            ->withBusyTimeout(self::BUSY_TIMEOUT_MILLISECONDS)
+            ->withPragma('page_size', self::PAGE_SIZE_BYTES)
+            ->withPragma('secure_delete', match ($secureDelete) {
+                SqliteSecureDeleteMode::Fast => self::SECURE_DELETE_PRAGMA_FAST_VALUE,
+                SqliteSecureDeleteMode::On => self::SECURE_DELETE_PRAGMA_ON,
+            })
+            ->withPragma('wal_autocheckpoint', self::walAutocheckpointPages(self::PAGE_SIZE_BYTES))
+            ->withWorkerOperations([QueueWorkerProtocol::OPERATION_NAME => $workerOperation]);
+
+        return self::initializeConnection($connector->connect($config, $cancellation), $synchronous, $cancellation, $limits, $secureDelete, $migrateLegacyPageSize);
+    }
+
+    /**
+     * @param ?SqliteSecureDeleteMode $configuredSecureDelete non-null only when open()/openForBroker() owns connection pragmas; fromConnection() leaves caller pragmas untouched
+     */
     private static function initializeConnection(
         SqliteWorkerOperationConnection $connection,
         SqliteSynchronousMode $synchronous,
         ?Cancellation $cancellation,
         ProtocolLimits $limits,
-        bool $alignWalAutocheckpoint,
+        ?SqliteSecureDeleteMode $configuredSecureDelete,
+        bool $migrateLegacyPageSize,
     ): self {
-        $initialization = async(static function () use ($connection, $synchronous, $limits, $alignWalAutocheckpoint): self {
-            if ($alignWalAutocheckpoint) {
+        $initialization = async(static function () use ($connection, $synchronous, $cancellation, $limits, $configuredSecureDelete, $migrateLegacyPageSize): self {
+            $sqliteVersion = (string) self::scalar($connection, 'SELECT sqlite_version()');
+            if (version_compare($sqliteVersion, self::SQLITE_MINIMUM_VERSION, '<')) {
+                throw new \RuntimeException('SQLite '.self::SQLITE_MINIMUM_VERSION.' or newer is required.');
+            }
+            if ('wal' !== strtolower((string) self::scalar($connection, 'PRAGMA journal_mode'))) {
+                throw new \RuntimeException('Queue storage requires effective file-backed WAL mode.');
+            }
+            if (self::effectiveSynchronousMode($connection) !== $synchronous) {
+                throw new \RuntimeException('Effective synchronous mode does not match the configured mode.');
+            }
+            $startupWarning = null;
+            if (null !== $configuredSecureDelete) {
+                self::assertSecureDeleteMode($connection, $configuredSecureDelete);
+                if ($migrateLegacyPageSize && self::isEligibleForPageSizeMigration($connection)) {
+                    $startupWarning = self::migrateLegacyPageSize($connection, $synchronous, $configuredSecureDelete, $cancellation);
+                }
                 $pageSize = (int) self::scalar($connection, 'PRAGMA page_size');
                 if ($pageSize > 0 && self::PAGE_SIZE_BYTES !== $pageSize) {
                     self::scalar($connection, 'PRAGMA wal_autocheckpoint = '.self::walAutocheckpointPages($pageSize));
                 }
+                self::assertSecureDeleteMode($connection, $configuredSecureDelete);
             }
             $configuration = [
                 'journal_mode' => (string) self::scalar($connection, 'PRAGMA journal_mode'),
-                'synchronous' => match (self::scalar($connection, 'PRAGMA synchronous')) {
-                    1 => SqliteSynchronousMode::Normal->value,
-                    2 => SqliteSynchronousMode::Full->value,
-                    default => throw new \RuntimeException('Effective synchronous mode must be normal or full.'),
-                },
+                'synchronous' => self::effectiveSynchronousMode($connection)->value,
                 'busy_timeout' => (int) self::scalar($connection, 'PRAGMA busy_timeout'),
                 'wal_autocheckpoint' => (int) self::scalar($connection, 'PRAGMA wal_autocheckpoint'),
-                'sqlite_version' => (string) self::scalar($connection, 'SELECT sqlite_version()'),
+                'sqlite_version' => $sqliteVersion,
             ];
             if ($configuration['synchronous'] !== $synchronous->value) {
                 throw new \RuntimeException('Effective synchronous mode does not match the configured mode.');
-            }
-            if (version_compare($configuration['sqlite_version'], self::SQLITE_MINIMUM_VERSION, '<')) {
-                throw new \RuntimeException('SQLite '.self::SQLITE_MINIMUM_VERSION.' or newer is required.');
             }
             if ('wal' !== $configuration['journal_mode']) {
                 throw new \RuntimeException('Queue storage requires effective file-backed WAL mode.');
@@ -376,7 +452,7 @@ final class SqliteQueueStorage
             $connection->executeScript(QueueSql::SCHEMA_SQL);
             $executor = $connection->createWorkerOperationExecutor($limits->maximumResultBytes(), QueueWorkerProtocol::MAXIMUM_RESULT_ROWS);
 
-            return new self($connection, $executor, $configuration, $limits);
+            return new self($connection, $executor, $configuration, $limits, $startupWarning);
         });
         $initialization->ignore();
         try {
@@ -389,6 +465,205 @@ final class SqliteQueueStorage
                 throw $error;
             }
         }
+    }
+
+    private static function isEligibleForPageSizeMigration(SqliteWorkerOperationConnection $connection): bool
+    {
+        if (self::LEGACY_PAGE_SIZE_BYTES !== (int) self::scalar($connection, 'PRAGMA page_size')) {
+            return false;
+        }
+        $tables = self::columnValues($connection, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", 'name');
+        if (['queue_messages'] !== $tables) {
+            return false;
+        }
+        $columns = self::columnValues($connection, 'PRAGMA table_info(queue_messages)', 'name');
+        sort($columns);
+
+        return self::EXPECTED_QUEUE_COLUMNS === $columns;
+    }
+
+    private static function migrateLegacyPageSize(
+        SqliteWorkerOperationConnection $connection,
+        SqliteSynchronousMode $synchronous,
+        SqliteSecureDeleteMode $secureDelete,
+        ?Cancellation $cancellation,
+    ): ?string {
+        $cancellation?->throwIfRequested();
+        $leftWal = false;
+        $restoredAfterVacuum = false;
+        try {
+            // Avoid burning the startup budget on SQLite's two-phase TRUNCATE busy waits when an external reader holds the WAL.
+            self::scalar($connection, 'PRAGMA busy_timeout = 0');
+            try {
+                $checkpoint = self::checkpointTruncateRow($connection);
+                if (0 !== $checkpoint[0] || $checkpoint[1] < 0 || $checkpoint[2] !== $checkpoint[1]) {
+                    self::scalar($connection, 'PRAGMA busy_timeout = '.self::BUSY_TIMEOUT_MILLISECONDS);
+                    self::verifyHealthyLegacyFallback($connection, $synchronous, $secureDelete, $cancellation);
+
+                    return 'Deferred 4,096-byte to 1,024-byte page_size conversion because WAL checkpoint was busy; continuing in verified 4,096-byte WAL mode and retrying on next broker start.';
+                }
+
+                $cancellation?->throwIfRequested();
+                if ('delete' !== strtolower((string) self::scalar($connection, 'PRAGMA journal_mode = DELETE'))) {
+                    self::scalar($connection, 'PRAGMA busy_timeout = '.self::BUSY_TIMEOUT_MILLISECONDS);
+                    self::verifyHealthyLegacyFallback($connection, $synchronous, $secureDelete, $cancellation);
+
+                    return 'Deferred 4,096-byte to 1,024-byte page_size conversion because journal_mode could not leave WAL; continuing in verified 4,096-byte WAL mode and retrying on next broker start.';
+                }
+                $leftWal = true;
+            } finally {
+                if (!$connection->isClosed() && (null === $cancellation || !$cancellation->isRequested())) {
+                    try {
+                        self::scalar($connection, 'PRAGMA busy_timeout = '.self::BUSY_TIMEOUT_MILLISECONDS);
+                    } catch (\Throwable) {
+                    }
+                }
+            }
+            if (self::effectiveSynchronousMode($connection) !== $synchronous) {
+                throw new \RuntimeException('Effective synchronous mode changed during page_size conversion.');
+            }
+            $cancellation?->throwIfRequested();
+            $connection->query('PRAGMA page_size = '.self::PAGE_SIZE_BYTES)->close();
+            $connection->query('VACUUM')->close();
+            $cancellation?->throwIfRequested();
+            if ('wal' !== strtolower((string) self::scalar($connection, 'PRAGMA journal_mode = WAL'))) {
+                throw new \RuntimeException('Could not restore WAL journal mode after page_size conversion.');
+            }
+            $leftWal = false;
+            $restoredAfterVacuum = true;
+            if (self::PAGE_SIZE_BYTES !== (int) self::scalar($connection, 'PRAGMA page_size')) {
+                throw new \RuntimeException('Database page_size did not convert to 1,024 bytes.');
+            }
+            if (self::effectiveSynchronousMode($connection) !== $synchronous) {
+                throw new \RuntimeException('Effective synchronous mode does not match the configured mode after page_size conversion.');
+            }
+            self::assertSecureDeleteMode($connection, $secureDelete);
+            if (self::BUSY_TIMEOUT_MILLISECONDS !== (int) self::scalar($connection, 'PRAGMA busy_timeout')) {
+                throw new \RuntimeException('SQLite busy_timeout did not restore after page_size conversion.');
+            }
+            $targetAutocheckpoint = self::walAutocheckpointPages(self::PAGE_SIZE_BYTES);
+            self::scalar($connection, 'PRAGMA wal_autocheckpoint = '.$targetAutocheckpoint);
+            if ($targetAutocheckpoint !== (int) self::scalar($connection, 'PRAGMA wal_autocheckpoint')) {
+                throw new \RuntimeException('WAL autocheckpoint did not align after page_size conversion.');
+            }
+            if ('ok' !== strtolower((string) self::scalar($connection, 'PRAGMA integrity_check'))) {
+                throw new \RuntimeException('SQLite integrity_check failed after page_size conversion.');
+            }
+
+            return null;
+        } catch (\Throwable $error) {
+            if ($restoredAfterVacuum || $error instanceof CancelledException || $error instanceof SqliteConnectionException || (null !== $cancellation && $cancellation->isRequested())) {
+                if ($leftWal && !$connection->isClosed() && (null === $cancellation || !$cancellation->isRequested())) {
+                    try {
+                        self::scalar($connection, 'PRAGMA journal_mode = WAL');
+                    } catch (\Throwable) {
+                    }
+                }
+
+                throw $error;
+            }
+            try {
+                if ($leftWal && 'wal' !== strtolower((string) self::scalar($connection, 'PRAGMA journal_mode = WAL'))) {
+                    throw new \RuntimeException('Could not restore WAL journal mode after failed page_size conversion.');
+                }
+                self::scalar($connection, 'PRAGMA busy_timeout = '.self::BUSY_TIMEOUT_MILLISECONDS);
+                self::verifyHealthyLegacyFallback($connection, $synchronous, $secureDelete, $cancellation);
+            } catch (\Throwable) {
+                throw $error;
+            }
+
+            return 'Deferred 4,096-byte to 1,024-byte page_size conversion after recoverable error ('.$error->getMessage().'); continuing in verified 4,096-byte WAL mode and retrying on next broker start.';
+        }
+    }
+
+    private static function verifyHealthyLegacyFallback(
+        SqliteWorkerOperationConnection $connection,
+        SqliteSynchronousMode $synchronous,
+        SqliteSecureDeleteMode $secureDelete,
+        ?Cancellation $cancellation,
+    ): void {
+        $cancellation?->throwIfRequested();
+        if ('wal' !== strtolower((string) self::scalar($connection, 'PRAGMA journal_mode'))) {
+            throw new \RuntimeException('Database is not in WAL mode after deferred page_size conversion.');
+        }
+        if (self::effectiveSynchronousMode($connection) !== $synchronous) {
+            throw new \RuntimeException('Effective synchronous mode does not match after deferred page_size conversion.');
+        }
+        self::assertSecureDeleteMode($connection, $secureDelete);
+        if (self::BUSY_TIMEOUT_MILLISECONDS !== (int) self::scalar($connection, 'PRAGMA busy_timeout')) {
+            throw new \RuntimeException('SQLite busy_timeout did not restore after deferred page_size conversion.');
+        }
+        if (self::LEGACY_PAGE_SIZE_BYTES !== (int) self::scalar($connection, 'PRAGMA page_size')) {
+            throw new \RuntimeException('Unexpected database page_size after deferred page_size conversion.');
+        }
+        $targetAutocheckpoint = self::walAutocheckpointPages(self::LEGACY_PAGE_SIZE_BYTES);
+        self::scalar($connection, 'PRAGMA wal_autocheckpoint = '.$targetAutocheckpoint);
+        if ($targetAutocheckpoint !== (int) self::scalar($connection, 'PRAGMA wal_autocheckpoint')) {
+            throw new \RuntimeException('WAL autocheckpoint did not align after deferred page_size conversion.');
+        }
+        if ('ok' !== strtolower((string) self::scalar($connection, 'PRAGMA integrity_check'))) {
+            throw new \RuntimeException('SQLite integrity_check failed after deferred page_size conversion.');
+        }
+        $cancellation?->throwIfRequested();
+    }
+
+    private static function effectiveSynchronousMode(SqliteWorkerOperationConnection $connection): SqliteSynchronousMode
+    {
+        return match (self::scalar($connection, 'PRAGMA synchronous')) {
+            1 => SqliteSynchronousMode::Normal,
+            2 => SqliteSynchronousMode::Full,
+            default => throw new \RuntimeException('Effective synchronous mode must be normal or full.'),
+        };
+    }
+
+    private static function assertSecureDeleteMode(SqliteWorkerOperationConnection $connection, SqliteSecureDeleteMode $expected): void
+    {
+        $expectedValue = match ($expected) {
+            SqliteSecureDeleteMode::On => self::SECURE_DELETE_PRAGMA_ON,
+            SqliteSecureDeleteMode::Fast => self::SECURE_DELETE_PRAGMA_FAST,
+        };
+        if ($expectedValue !== (int) self::scalar($connection, 'PRAGMA secure_delete')) {
+            throw new \RuntimeException('Effective secure_delete mode does not match the configured mode.');
+        }
+    }
+
+    /** @return array{int, int, int} */
+    private static function checkpointTruncateRow(SqliteWorkerOperationConnection $connection): array
+    {
+        $result = $connection->query('PRAGMA wal_checkpoint(TRUNCATE)');
+        try {
+            $row = $result->fetchRow();
+            if (null === $row) {
+                throw new \RuntimeException('SQLite WAL checkpoint returned no row.');
+            }
+            $values = array_values($row);
+            if (\count($values) < 3) {
+                throw new \RuntimeException('SQLite WAL checkpoint returned an incomplete row.');
+            }
+
+            return [(int) $values[0], (int) $values[1], (int) $values[2]];
+        } finally {
+            $result->close();
+        }
+    }
+
+    /** @return list<string> */
+    private static function columnValues(SqliteWorkerOperationConnection $connection, string $sql, string $column): array
+    {
+        $result = $connection->query($sql);
+        $values = [];
+        try {
+            while (null !== ($row = $result->fetchRow())) {
+                if (!\array_key_exists($column, $row) || !\is_string($row[$column])) {
+                    throw new \RuntimeException('SQLite schema query returned an unexpected column value.');
+                }
+                $values[] = $row[$column];
+            }
+        } finally {
+            $result->close();
+        }
+
+        return $values;
     }
 
     /** @param positive-int $pageSize */

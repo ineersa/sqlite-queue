@@ -99,6 +99,16 @@ WAL growth can reflect sustained writes or readers holding snapshots. Avoid leav
 
 A healthy broker shutdown attempts WAL truncation and reclaims database pages when at least 1 MiB and 25% of all pages are free. This also handles pre-existing databases without migration. Inspect the `maintenance` event: only completed or below-threshold maintenance promises a zero-length or absent WAL; busy, failed, expired or unattempted maintenance promises no size bound. Reclamation can require temporary free disk space of up to about twice the database size and shares the original shutdown deadline. Abrupt termination skips it. See [shutdown disk reclamation](sqlite-worker.md#shutdown-disk-reclamation) for exact bounds and outcomes; never delete a remaining WAL as a substitute.
 
+### Upgrading legacy 4,096-byte databases
+
+On first broker startup against an existing 4,096-byte queue database (where `queue_messages` is the only user table), the broker automatically converts the database once to 1,024-byte pages before reporting `ready` (see [startup page-size conversion](sqlite-worker.md#startup-page-size-conversion)):
+
+- **Back up first:** take a verified [offline backup](#back-up-offline) before upgrading production databases.
+- **Free disk space:** conversion runs `VACUUM`, which can temporarily require up to about twice the current database size in free space on the same filesystem.
+- **Startup time budget:** conversion shares the broker's startup storage deadline (`BrokerFactory::storageOperationTimeoutSeconds`, 10 seconds by default). Very large legacy databases may exceed 10 seconds; if startup fails due to timeout or cancellation, SQLite rolls back any incomplete `VACUUM` atomically on the next start, and you can raise `BrokerFactory::storageOperationTimeoutSeconds` in embedded hosts or drain/reclaim the backlog before upgrading.
+- **Locked/recoverable deferral:** if an external reader holds the WAL busy or a recoverable error occurs within budget, the broker verifies 4,096-byte WAL health (`integrity_check = ok`), logs a warning on stderr, serves normally, and retries conversion on the next broker start.
+- **`secure_delete = fast` privacy note:** the default `fast` mode avoids zeroing freed overflow pages on `CLAIM` and `DELETE` (including on existing databases), which can leave readable deleted payloads on free pages even after checkpoint until overwritten or vacuumed. Set `sqlite_queue.secure_delete: 'on'` (quoted in YAML) or `--secure-delete=on` if freed overflow pages must be zeroed immediately.
+
 Decide whether NORMAL's power-loss risk is acceptable. It can lose a confirmed send, so it does not promise at-least-once delivery across an OS crash or power failure. It can also lose a confirmed settlement, leading to repeat handling. FULL is stronger when storage honors synchronization, but cannot make application effects exactly once. See [storage and durability](contracts.md#storage-and-durability).
 
 ## Back up offline

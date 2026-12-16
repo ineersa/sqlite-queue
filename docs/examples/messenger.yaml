@@ -5,6 +5,8 @@
 sqlite_queue:
     redeliver_timeout: 60
     synchronous: normal
+    # Use 'on' (quoted in YAML) to zero freed overflow pages immediately at higher write volume.
+    secure_delete: fast
     # Optional. Defaults preserve the published 1,040,000-byte / 64-connection budgets.
     # max_payload: 1040000
     # max_connections: 64

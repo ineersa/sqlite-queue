@@ -14,6 +14,7 @@ use Ineersa\SqliteQueue\Protocol\ProtocolLimits;
 use Ineersa\SqliteQueue\Queue;
 use Ineersa\SqliteQueue\Sqlite\MaintenanceOutcomeEnum;
 use Ineersa\SqliteQueue\Sqlite\QueueWorkerOperation;
+use Ineersa\SqliteQueue\Sqlite\SqliteSecureDeleteMode;
 use Ineersa\SqliteQueue\Sqlite\SqliteSynchronousMode;
 use Revolt\EventLoop;
 use Symfony\Component\Clock\Clock;
@@ -56,6 +57,7 @@ final class BrokerCommand extends BaseCommand
         private readonly int $maxConnections = Limits::MAX_CONNECTIONS,
         // Ordinary callers and the standalone binary keep the driver's default ProcessContextFactory isolation.
         private readonly SqliteConnector $connector = new SqliteConnector(),
+        private readonly SqliteSecureDeleteMode $secureDelete = SqliteSecureDeleteMode::Fast,
     ) {
         if ($redeliverTimeoutSeconds <= 0) {
             throw new \InvalidArgumentException('Redelivery timeout must be positive seconds.');
@@ -75,6 +77,7 @@ final class BrokerCommand extends BaseCommand
             ->addOption('endpoint', null, InputOption::VALUE_REQUIRED, 'Absolute path to the private Unix socket file.')
             ->addOption('redeliver-timeout', null, InputOption::VALUE_REQUIRED, 'Reservation redelivery timeout in seconds.', (string) $this->redeliverTimeoutSeconds)
             ->addOption('synchronous', null, InputOption::VALUE_REQUIRED, 'SQLite WAL synchronous mode: normal or full.', $this->synchronous->value)
+            ->addOption('secure-delete', null, InputOption::VALUE_REQUIRED, 'SQLite secure_delete mode: fast or on.', $this->secureDelete->value)
             ->addOption('max-payload', null, InputOption::VALUE_REQUIRED, 'Maximum combined body and headers bytes.', (string) $this->limits->maxPayload)
             ->addOption('max-connections', null, InputOption::VALUE_REQUIRED, 'Maximum simultaneous broker client sessions, including notification sockets.', (string) $this->limits->maxConnections)
             ->setHelp('Readiness, framing bounds, lifetime locks, failure handling, and client recovery are documented in docs/broker-protocol.md.');
@@ -92,6 +95,14 @@ final class BrokerCommand extends BaseCommand
             $synchronous = SqliteSynchronousMode::tryFrom($synchronousValue);
             if (null === $synchronous) {
                 throw new \InvalidArgumentException('--synchronous must be normal or full.');
+            }
+            $secureDeleteValue = $input->getOption('secure-delete');
+            if (!\is_string($secureDeleteValue)) {
+                throw new \InvalidArgumentException('--secure-delete must be fast or on.');
+            }
+            $secureDelete = SqliteSecureDeleteMode::tryFrom($secureDeleteValue);
+            if (null === $secureDelete) {
+                throw new \InvalidArgumentException('--secure-delete must be fast or on.');
             }
             $database = $input->getOption('database');
             $endpoint = $input->getOption('endpoint');
@@ -140,7 +151,11 @@ final class BrokerCommand extends BaseCommand
                 workerOperation: $this->workerOperation,
                 limits: $limits,
                 connector: $this->connector,
+                secureDelete: $secureDelete,
             ))->create();
+            if (null !== ($warning = $broker->startupWarning())) {
+                $errors->writeln('Warning: '.$warning);
+            }
             $code = $broker->run(function (array $event) use ($output): void {
                 $this->write($event, $output);
             }, $shutdown->getCancellation());

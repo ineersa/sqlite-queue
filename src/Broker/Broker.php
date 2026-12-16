@@ -195,6 +195,12 @@ final class Broker
         return $this->maintenanceResult;
     }
 
+    /** Non-null when automatic startup page-size conversion was deferred after a recoverable error. */
+    public function startupWarning(): ?string
+    {
+        return $this->storage->startupWarning();
+    }
+
     public function stop(): void
     {
         if (!$this->stopping) {
