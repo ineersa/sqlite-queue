@@ -148,7 +148,7 @@ The standard broker exposes no YAML or CLI settings for these remaining bounds. 
 | Driver close ceiling | 5 seconds | No package YAML or CLI setting. Cancellation can tighten cleanup's budget, not extend it. |
 | Public WAIT and WAIT_ANY duration | 0 through 30,000 milliseconds | Each call chooses a duration within this fixed limit. Not a global timeout setting. |
 | Standard SQLite busy timeout | 5,000 milliseconds | No broker YAML or CLI setting. Not a whole-operation deadline. |
-| Standard WAL autocheckpoint | 1,000 pages | No broker YAML or CLI setting. |
+| Standard WAL autocheckpoint | ~4 MiB (4,000 pages at 1,024-byte pages; 1,000 pages on existing 4,096-byte databases) | No broker YAML or CLI setting. |
 | Handler execution time | No package-imposed limit | No sqlite-queue handler timeout setting exists. Enforce application deadlines or process-supervisor limits yourself. |
 
 The [storage budget reference](sqlite-worker.md#cancellation-and-budgets) explains deadline ownership and shutdown escalation. The [protocol reference](broker-protocol.md#framing-and-limits) lists payload, frame, and queue-selection bounds. Advanced callers transferring an already configured driver connection own that configuration; this does not add settings to the standard broker commands.
