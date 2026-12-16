@@ -319,8 +319,8 @@ final class SqliteQueueStorageTest extends TestCase
                 $db->exec('PRAGMA page_size = '.self::LEGACY_DATABASE_PAGE_SIZE_BYTES);
                 $db->exec('PRAGMA journal_mode = WAL');
                 $db->exec(QueueSql::SCHEMA_SQL);
-                $db->exec('CREATE TABLE other_app (id INTEGER PRIMARY KEY, label TEXT NOT NULL)');
-                $db->exec("INSERT INTO other_app (label) VALUES ('keep-me')");
+                $db->exec('CREATE TABLE sqliteAudit (label TEXT NOT NULL)');
+                $db->exec("INSERT INTO sqliteAudit (rowid, label) VALUES (99, 'keep-me')");
                 $db->exec('PRAGMA wal_checkpoint(TRUNCATE)');
             } finally {
                 $db->close();
@@ -335,7 +335,10 @@ final class SqliteQueueStorageTest extends TestCase
             $check = new \SQLite3($unrelated->path());
             try {
                 $this->assertSame(self::LEGACY_DATABASE_PAGE_SIZE_BYTES, $check->querySingle('PRAGMA page_size'));
-                $this->assertSame('keep-me', $check->querySingle('SELECT label FROM other_app'));
+                $this->assertSame([
+                    'rowid' => 99,
+                    'label' => 'keep-me',
+                ], $check->querySingle('SELECT rowid, label FROM sqliteAudit', true));
             } finally {
                 $check->close();
             }

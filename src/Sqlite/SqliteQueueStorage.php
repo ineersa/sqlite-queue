@@ -472,7 +472,7 @@ final class SqliteQueueStorage
         if (self::LEGACY_PAGE_SIZE_BYTES !== (int) self::scalar($connection, 'PRAGMA page_size')) {
             return false;
         }
-        $tables = self::columnValues($connection, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name", 'name');
+        $tables = self::columnValues($connection, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT GLOB 'sqlite_*' ORDER BY name", 'name');
         if (['queue_messages'] !== $tables) {
             return false;
         }
