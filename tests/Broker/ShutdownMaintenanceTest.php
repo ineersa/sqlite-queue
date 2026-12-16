@@ -349,7 +349,6 @@ final class ShutdownMaintenanceTest extends TestCase
         $db = new \SQLite3($fixture->path());
         $db->enableExceptions(true);
         try {
-            $db->exec('PRAGMA page_size = 1024');
             $db->exec('PRAGMA auto_vacuum=NONE');
             $db->exec(QueueSql::SCHEMA_SQL);
             for ($id = 1; $id <= $remaining; ++$id) {

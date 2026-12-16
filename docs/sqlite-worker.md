@@ -32,28 +32,15 @@ The package requires `amphp/process ^2.1.2`, including for downstream installs. 
 | SQLite version | At least 3.31.0, checked during initialization. |
 | Journal mode | WAL, verified by readback. |
 | Synchronous mode | NORMAL by default, or FULL; verified against the requested mode. |
-| Page size | 1,024 bytes for newly created databases; eligible existing 4,096-byte queue databases convert automatically once at broker startup. |
-| Secure delete | FAST by default, or ON; verified against the requested mode. `FAST` zeroes deleted B-tree cells on dirty pages without extra WAL writes for freed overflow pages, which can leave readable deleted payloads on free pages even after checkpoint (including existing databases) until overwritten or vacuumed. `ON` zeroes freed overflow pages immediately at higher write volume. |
+| Page size | 1,024 bytes for newly created databases; existing databases retain their page size. |
+| Secure delete | `FAST` (may retain deleted data on freed overflow pages until overwritten or vacuumed). |
 | SQLite busy timeout | 5,000 milliseconds. |
-| WAL autocheckpoint | ~4 MiB (`4,000` pages at 1,024-byte pages; scaled to `max(1, intdiv(4_096_000, page_size))` for databases with another page size, keeping `1,000` pages on 4,096-byte databases). |
+| WAL autocheckpoint | 4,000 pages (~4 MiB on 1,024-byte databases; ~16 MiB on existing 4,096-byte databases). |
 | Write transaction mode | Immediate. |
 
-The public broker configuration selects synchronous mode with `--synchronous=normal|full` or bundle `sqlite_queue.synchronous` (PHP `SqliteSynchronousMode`), and `secure_delete` mode with `--secure-delete=fast|on` or bundle `sqlite_queue.secure_delete` (quote `'on'` in YAML; PHP `SqliteSecureDeleteMode`).
+The public broker configuration selects synchronous mode with `--synchronous=normal|full` or bundle `sqlite_queue.synchronous`. PHP callers use `SqliteSynchronousMode`.
 
 The advanced [engine API](queue-engine.md#opening-and-ownership) can take exclusive ownership of an already configured driver connection. It does not grant concurrent access to that connection or make independent database access safe while a broker owns the file.
-
-### Startup page-size conversion
-
-When the broker opens an existing database under its lifetime locks and within the existing startup storage budget (`BrokerFactory::storageOperationTimeoutSeconds`, 10 seconds by default), it checks whether the file is an eligible legacy 4,096-byte queue database: `PRAGMA page_size` is `4096`, `queue_messages` is the only non-internal table in `sqlite_master`, and its columns match the queue schema. Already-converted 1,024-byte databases, new databases, custom page sizes, and databases containing unrelated tables are never rewritten or switched out of WAL mode. Direct `SqliteQueueStorage::open()` and `fromConnection()` callers do not perform automatic conversion.
-
-For an eligible 4,096-byte queue database, the broker runs a one-time conversion on its driver worker connection before reporting `ready`:
-
-1. `PRAGMA wal_checkpoint(TRUNCATE)` (checking that no reader holds the WAL busy).
-2. `PRAGMA journal_mode = DELETE`, preserving the configured `synchronous` mode during rollback journaling.
-3. `PRAGMA page_size = 1024` followed by `VACUUM` outside any transaction (preserving pending and reserved rows, binary payloads, delays, and `sqlite_sequence`).
-4. `PRAGMA journal_mode = WAL`, then verification of `WAL`, `synchronous`, `secure_delete`, `page_size = 1024`, `wal_autocheckpoint = 4000`, and `PRAGMA integrity_check = ok`.
-
-Subsequent broker starts see `page_size = 1024` and skip conversion with no migration ledger. Conversion uses `VACUUM` and can temporarily require free disk space of up to about twice the database size; take an [offline backup](operations.md#back-up-offline) before upgrading large legacy databases. On a recoverable conversion error within the startup budget (such as a busy external WAL reader or failed `VACUUM` that restores cleanly to verified 4,096-byte WAL mode with `integrity_check = ok` and `wal_autocheckpoint = 1000`), the broker emits a warning on stderr (also readable via `Broker::startupWarning()`), starts in 4,096-byte WAL mode, and retries automatically on the next broker start. On cancellation, startup budget expiry, connection loss, or uncertain verification state, startup fails closed without binding the socket or reporting `ready`; interrupted rollback-journal `VACUUM` is recovered atomically by SQLite on the next start.
 
 ## Cancellation and budgets
 
@@ -94,7 +81,7 @@ For cancellation, mutation uncertainty, and explicit recovery, use the shared [u
 
 ## Shutdown disk reclamation
 
-After a healthy client drain, while still holding its lifetime locks, the broker submits a shutdown-only no-op through the serial executor. This waits behind any already-dispatched notifier lookup before releasing executor ownership; it uses the remaining shutdown budget, not a new deadline. It then uses the same driver's SQLite connection for `PRAGMA wal_checkpoint(TRUNCATE)`. If the free list contains **at least 1 MiB and at least 25% of all database pages**, it runs `VACUUM`, then checkpoints with `TRUNCATE` again because vacuuming writes to the WAL. Smaller free lists are retained for reuse. There is no maintenance work per message, no change to synchronous mode or the ~4 MiB automatic checkpoint threshold, and no `journal_size_limit` (which would not impose a hard running WAL-size cap).
+After a healthy client drain, while still holding its lifetime locks, the broker submits a shutdown-only no-op through the serial executor. This waits behind any already-dispatched notifier lookup before releasing executor ownership; it uses the remaining shutdown budget, not a new deadline. It then uses the same driver's SQLite connection for `PRAGMA wal_checkpoint(TRUNCATE)`. If the free list contains **at least 1 MiB and at least 25% of all database pages**, it runs `VACUUM`, then checkpoints with `TRUNCATE` again because vacuuming writes to the WAL. Smaller free lists are retained for reuse. There is no maintenance work per message, no change to synchronous mode or the 4,000-page automatic checkpoint, and no `journal_size_limit` (which would not impose a hard running WAL-size cap).
 
 After `completed` maintenance, the WAL is absent or zero-length and the free list is zero. After `skipped_below_threshold`, checkpointing still completed: the WAL is absent or zero-length and free bytes are less than `max(1 MiB, database bytes / 4)`. These bounds concern allocated SQLite pages, including schema, indexes and partially filled pages, not just payload bytes. `busy`, `failed`, `deadline_reached` and `not_attempted` promise no file-size bound. Maintenance failures do not change a successful drain's exit status; data remains subject to the unchanged durability guarantees below.
 

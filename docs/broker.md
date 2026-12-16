@@ -43,9 +43,9 @@ See the [broker command options](configuration.md#broker-command-options) for th
 
 Both paths must be absolute. The canonical socket path must be no longer than **100 bytes**, including the directory. Use `0700` parent directories and `0600` files; keep the database, its SQLite companions, and the socket private to the same Unix user. Startup refuses an existing endpoint rather than removing it. Use `/tmp` only for this demo; choose persistent storage for production.
 
-`--redeliver-timeout` is the reservation duration in positive integer **seconds**, not a handler execution limit. It defaults to 60. `--synchronous` accepts `normal` and `full`, defaulting to `normal`. `--secure-delete` accepts `fast` and `on`, defaulting to `fast`. The standalone command does not read Symfony bundle configuration.
+`--redeliver-timeout` is the reservation duration in positive integer **seconds**, not a handler execution limit. It defaults to 60. `--synchronous` accepts `normal` and `full`, defaulting to `normal`. The standalone command does not read Symfony bundle configuration.
 
-With the bundle enabled, `php bin/console sqlite-queue:broker` accepts the same options. That command uses `sqlite_queue.redeliver_timeout`, `sqlite_queue.synchronous`, and `sqlite_queue.secure_delete` unless a CLI value overrides them. Neither command starts automatically when a client connects.
+With the bundle enabled, `php bin/console sqlite-queue:broker` accepts the same options. That command uses `sqlite_queue.redeliver_timeout` and `sqlite_queue.synchronous` unless a CLI value overrides them. Neither command starts automatically when a client connects.
 
 ## Send and settle a message
 
@@ -187,21 +187,3 @@ sqlite_queue:
 ```
 
 For an embedded broker, pass `synchronous: SqliteSynchronousMode::Full` to `BrokerFactory`. Its `visibilityTimeout` argument uses milliseconds, unlike the CLI's seconds. See [storage configuration](sqlite-worker.md#connection-configuration) and [storage and durability](contracts.md#storage-and-durability) for the lower-level contracts.
-
-## SQLite `secure_delete` mode
-
-Choose how SQLite handles freed overflow pages when messages are claimed or deleted:
-
-| Mode | Behavior |
-| --- | --- |
-| `fast` | Default. Zeroes deleted B-tree cells on dirty pages without extra WAL writes for freed overflow pages. Lower write volume, but readable deleted payloads can remain on free pages even after checkpoint (including existing databases) until overwritten or reclaimed by `VACUUM`. |
-| `on` | Zeroes freed overflow pages immediately during mutations, at higher WAL write volume. |
-
-Pass `--secure-delete=on` to either broker command, or set the bundle default (quote `'on'` in YAML to avoid YAML 1.1 boolean coercion in editors and linters):
-
-```yaml
-sqlite_queue:
-    secure_delete: 'on'
-```
-
-For an embedded broker, pass `secureDelete: SqliteSecureDeleteMode::On` to `BrokerFactory`.

@@ -10,20 +10,17 @@ Put broker defaults in your application's `config/packages/sqlite_queue.yaml`:
 sqlite_queue:
     redeliver_timeout: 60
     synchronous: normal
-    # Quote 'on' in YAML to avoid YAML 1.1 boolean coercion in editors/linters.
-    secure_delete: fast
     # Optional. Defaults preserve the published 1,040,000-byte / 64-connection budgets.
     # max_payload: 1040000
     # max_connections: 64
 ```
 
-These are the **only five `sqlite_queue` configuration keys**. They configure the bundle's `sqlite-queue:broker` command, not the standalone executable or individual transports.
+These are the **only four `sqlite_queue` configuration keys**. They configure the bundle's `sqlite-queue:broker` command, not the standalone executable or individual transports.
 
 | Key | Type and allowed values | Units | Default | Effect |
 | --- | --- | --- | --- | --- |
 | `redeliver_timeout` | Positive integer, at most `intdiv(PHP_INT_MAX, 1000)` | Seconds | `60` | Reservation duration for all queues served by this broker. Expired reservations become eligible for redelivery. Not a handler execution limit. |
 | `synchronous` | String: `normal` or `full` | None | `normal` | WAL commit durability for this broker's database. |
-| `secure_delete` | String: `fast` or `'on'` | None | `fast` | SQLite `PRAGMA secure_delete` mode (`FAST` or `ON`). Quote `'on'` in YAML. `fast` zeroes deleted B-tree cells on dirty pages without extra WAL writes for freed overflow pages, which can leave readable deleted payloads on free pages even after checkpoint (including existing databases) until overwritten or vacuumed. `on` zeroes freed overflow pages immediately at higher write volume. |
 | `max_payload` | Positive integer at most `4,294,967,295 - 4 - 8,192 - 380` | Bytes | `1,040,000` | Combined body and header budget for every queue served by this broker. The frame budget is derived from this value. Do not lower it below retained messages. |
 | `max_connections` | Positive integer | Connections | `64` | Maximum simultaneous broker client sessions, including notification connections. |
 
@@ -33,7 +30,7 @@ NORMAL preserves commits across application or process crashes, but can lose rec
 
 ## Broker command options
 
-Both commands define the same seven broker-specific options:
+Both commands define the same six broker-specific options:
 
 - Symfony application: `php bin/console sqlite-queue:broker`.
 - Standalone installation: `vendor/bin/sqlite-queue broker`.
@@ -46,11 +43,10 @@ Every option takes a value. There are no broker-specific positional arguments.
 | `--endpoint=PATH` | Required absolute Unix socket path; canonical path at most 100 bytes | Bytes for the path limit | None; required on every start | Socket on which the broker accepts clients. Must match the clients' endpoint. Startup refuses any existing entry at this path rather than removing it. |
 | `--redeliver-timeout=SECONDS` | Positive integer, at most `intdiv(PHP_INT_MAX, 1000)` | Seconds | Bundle YAML value, otherwise `60` | Overrides the reservation duration. It does not limit total processing time while keepalive renewals succeed. |
 | `--synchronous=MODE` | `normal` or `full` | None | Bundle YAML value, otherwise `normal` | Overrides SQLite WAL synchronous mode. Applies to every queue in this database. |
-| `--secure-delete=MODE` | `fast` or `on` | None | Bundle YAML value, otherwise `fast` | Overrides SQLite `secure_delete` mode (`FAST` or `ON`). `fast` can leave readable deleted payloads on free pages even after checkpoint; `on` zeroes freed overflow pages immediately at higher write volume. |
 | `--max-payload=BYTES` | Positive integer at most `4,294,967,295 - 4 - 8,192 - 380` | Bytes | Bundle YAML value, otherwise `1,040,000` | Overrides the combined body and header budget. The frame budget is derived from this value. |
 | `--max-connections=COUNT` | Positive integer | Connections | Bundle YAML value, otherwise `64` | Overrides the simultaneous client-session budget, including notification connections. |
 
-For the standalone command, the last five defaults are always `60`, `normal`, `fast`, `1,040,000`, and `64` unless explicitly supplied. Database and endpoint paths have no bundle YAML equivalents. Keep both parent directories private, owned by the broker's Unix user, and already present. See [path and permission requirements](operations.md#paths-and-permissions).
+For the standalone command, the last four defaults are always `60`, `normal`, `1,040,000`, and `64` unless explicitly supplied. Database and endpoint paths have no bundle YAML equivalents. Keep both parent directories private, owned by the broker's Unix user, and already present. See [path and permission requirements](operations.md#paths-and-permissions).
 
 For example, after preparing the private directory:
 
@@ -132,7 +128,6 @@ These constructor and method arguments do not have corresponding bundle keys. Th
 | --- | --- | --- | --- |
 | `BrokerFactory::visibilityTimeout` | Positive integer milliseconds | `60_000` | PHP equivalent of the CLI reservation setting, but with different units. |
 | `BrokerFactory::synchronous` | `SqliteSynchronousMode` enum | `SqliteSynchronousMode::Normal` | PHP equivalent of `--synchronous`; `SqliteSynchronousMode::Full` selects FULL. |
-| `BrokerFactory::secureDelete` | `SqliteSecureDeleteMode` enum | `SqliteSecureDeleteMode::Fast` | PHP equivalent of `--secure-delete`; `SqliteSecureDeleteMode::On` selects ON. |
 | `BrokerFactory::storageOperationTimeoutSeconds` | Positive, finite float seconds | `10` | Configurable in PHP only. Sets both the overall storage-startup deadline and each storage-operation deadline. No YAML key or CLI flag exists. |
 | `BrokerFactory::limits` | `ProtocolLimits` | `new ProtocolLimits()` | PHP equivalent of `--max-payload` and `--max-connections`. Defaults preserve the published 1,040,000-byte and 64-connection budgets. |
 | `BrokerFactory::connector` | `Fabpot\Amp\Sqlite\SqliteConnector` | `new SqliteConnector()` | Optional driver connector. The default keeps the driver's `ProcessContextFactory` isolation. Pass a configured connector when the host must control Amp worker process launch. The Symfony bundle registers this class and injects it into `sqlite-queue:broker`; replace that service in the host container. There is no YAML key or CLI flag. |
@@ -153,8 +148,7 @@ The standard broker exposes no YAML or CLI settings for these remaining bounds. 
 | Driver close ceiling | 5 seconds | No package YAML or CLI setting. Cancellation can tighten cleanup's budget, not extend it. |
 | Public WAIT and WAIT_ANY duration | 0 through 30,000 milliseconds | Each call chooses a duration within this fixed limit. Not a global timeout setting. |
 | Standard SQLite busy timeout | 5,000 milliseconds | No broker YAML or CLI setting. Not a whole-operation deadline. |
-| Standard WAL autocheckpoint | ~4 MiB (4,000 pages at 1,024-byte pages; 1,000 pages on existing 4,096-byte databases) | No broker YAML or CLI setting. |
-| Legacy 4,096-byte page-size conversion | Automatic once at broker startup before readiness | No broker YAML or CLI setting. Eligible 4,096-byte queue databases convert automatically to 1,024-byte pages; see [startup page-size conversion](sqlite-worker.md#startup-page-size-conversion). |
+| Standard WAL autocheckpoint | 4,000 pages (~4 MiB at 1,024-byte pages; ~16 MiB on existing 4,096-byte databases) | No broker YAML or CLI setting. |
 | Handler execution time | No package-imposed limit | No sqlite-queue handler timeout setting exists. Enforce application deadlines or process-supervisor limits yourself. |
 
 The [storage budget reference](sqlite-worker.md#cancellation-and-budgets) explains deadline ownership and shutdown escalation. The [protocol reference](broker-protocol.md#framing-and-limits) lists payload, frame, and queue-selection bounds. Advanced callers transferring an already configured driver connection own that configuration; this does not add settings to the standard broker commands.

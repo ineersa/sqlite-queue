@@ -13,7 +13,6 @@ use Ineersa\SqliteQueue\Protocol\ProtocolLimits;
 use Ineersa\SqliteQueue\Queue;
 use Ineersa\SqliteQueue\Sqlite\QueueWorkerOperation;
 use Ineersa\SqliteQueue\Sqlite\SqliteQueueStorage;
-use Ineersa\SqliteQueue\Sqlite\SqliteSecureDeleteMode;
 use Ineersa\SqliteQueue\Sqlite\SqliteSynchronousMode;
 use Revolt\EventLoop;
 use Symfony\Component\Filesystem\Exception\IOException;
@@ -39,7 +38,6 @@ final class BrokerFactory
      * @param float                   $storageOperationTimeoutSeconds overall storage startup and per-operation budgets in seconds
      * @param ProtocolLimits          $limits                         configurable payload and connection budgets; defaults preserve published v1 limits
      * @param SqliteConnector         $connector                      driver connector; default keeps the driver's ProcessContextFactory isolation
-     * @param SqliteSecureDeleteMode  $secureDelete                   FAST is the default; ON zeroes freed overflow pages immediately at higher write volume
      */
     public function __construct(
         private readonly string $database,
@@ -53,7 +51,6 @@ final class BrokerFactory
         private readonly ProtocolLimits $limits = new ProtocolLimits(),
         // Ordinary callers keep the driver's default ProcessContextFactory isolation without constructing the connector.
         private readonly SqliteConnector $connector = new SqliteConnector(),
-        private readonly SqliteSecureDeleteMode $secureDelete = SqliteSecureDeleteMode::Fast,
     ) {
         if ($visibilityTimeout <= 0) {
             throw new \InvalidArgumentException('Visibility timeout must be positive milliseconds.');
@@ -93,7 +90,7 @@ final class BrokerFactory
             $this->assertNotCancelled();
             $startupDeadline = new TimeoutCancellation($this->storageOperationTimeoutSeconds, 'Broker storage startup deadline expired.');
             $startupCancellation = null === $this->cancellation ? $startupDeadline : new CompositeCancellation($this->cancellation, $startupDeadline);
-            $storage = SqliteQueueStorage::openForBroker($locks->database, $this->synchronous, $startupCancellation, $this->workerOperation, $this->limits, $this->connector, $this->secureDelete);
+            $storage = SqliteQueueStorage::open($locks->database, $this->synchronous, $startupCancellation, $this->workerOperation, $this->limits, $this->connector);
             unset($startupCancellation, $startupDeadline);
             $release[] = $storage->close(...);
             $clock = $this->clock ?? static fn (): int => (int) floor(microtime(true) * 1000);

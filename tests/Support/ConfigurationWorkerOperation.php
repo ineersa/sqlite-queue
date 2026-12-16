@@ -23,15 +23,8 @@ final readonly class ConfigurationWorkerOperation implements Operation
 
     public function run(array $parameters): OperationResultDTO
     {
-        $pragma = $parameters['pragma'] ?? 'synchronous';
-        $sql = match ($pragma) {
-            'synchronous' => 'SELECT synchronous AS value FROM pragma_synchronous',
-            'page_size' => 'SELECT page_size AS value FROM pragma_page_size',
-            'secure_delete' => 'SELECT secure_delete AS value FROM pragma_secure_delete',
-            default => throw new \InvalidArgumentException('Unsupported pragma readback.'),
-        };
-        $result = $this->sql->execute($sql, []);
+        $result = $this->sql->execute('SELECT synchronous FROM pragma_synchronous', []);
 
-        return new OperationResultDTO(Outcome::ReadOnly, ['value' => $result['rows'][0]['value']]);
+        return new OperationResultDTO(Outcome::ReadOnly, ['value' => $result['rows'][0]['synchronous']]);
     }
 }
