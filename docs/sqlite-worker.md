@@ -32,8 +32,10 @@ The package requires `amphp/process ^2.1.2`, including for downstream installs. 
 | SQLite version | At least 3.31.0, checked during initialization. |
 | Journal mode | WAL, verified by readback. |
 | Synchronous mode | NORMAL by default, or FULL; verified against the requested mode. |
+| Page size | 1,024 bytes for newly created databases; existing databases retain their page size. |
+| Secure delete | `FAST` (may retain deleted data on freed overflow pages until overwritten or vacuumed). |
 | SQLite busy timeout | 5,000 milliseconds. |
-| WAL autocheckpoint | 1,000 pages. |
+| WAL autocheckpoint | 4,000 pages (~4 MiB on 1,024-byte databases; ~16 MiB on existing 4,096-byte databases). |
 | Write transaction mode | Immediate. |
 
 The public broker configuration selects synchronous mode with `--synchronous=normal|full` or bundle `sqlite_queue.synchronous`. PHP callers use `SqliteSynchronousMode`.
@@ -79,7 +81,7 @@ For cancellation, mutation uncertainty, and explicit recovery, use the shared [u
 
 ## Shutdown disk reclamation
 
-After a healthy client drain, while still holding its lifetime locks, the broker submits a shutdown-only no-op through the serial executor. This waits behind any already-dispatched notifier lookup before releasing executor ownership; it uses the remaining shutdown budget, not a new deadline. It then uses the same driver's SQLite connection for `PRAGMA wal_checkpoint(TRUNCATE)`. If the free list contains **at least 1 MiB and at least 25% of all database pages**, it runs `VACUUM`, then checkpoints with `TRUNCATE` again because vacuuming writes to the WAL. Smaller free lists are retained for reuse. There is no maintenance work per message, no change to synchronous mode or the 1,000-page automatic checkpoint, and no `journal_size_limit` (which would not impose a hard running WAL-size cap).
+After a healthy client drain, while still holding its lifetime locks, the broker submits a shutdown-only no-op through the serial executor. This waits behind any already-dispatched notifier lookup before releasing executor ownership; it uses the remaining shutdown budget, not a new deadline. It then uses the same driver's SQLite connection for `PRAGMA wal_checkpoint(TRUNCATE)`. If the free list contains **at least 1 MiB and at least 25% of all database pages**, it runs `VACUUM`, then checkpoints with `TRUNCATE` again because vacuuming writes to the WAL. Smaller free lists are retained for reuse. There is no maintenance work per message, no change to synchronous mode or the 4,000-page automatic checkpoint, and no `journal_size_limit` (which would not impose a hard running WAL-size cap).
 
 After `completed` maintenance, the WAL is absent or zero-length and the free list is zero. After `skipped_below_threshold`, checkpointing still completed: the WAL is absent or zero-length and free bytes are less than `max(1 MiB, database bytes / 4)`. These bounds concern allocated SQLite pages, including schema, indexes and partially filled pages, not just payload bytes. `busy`, `failed`, `deadline_reached` and `not_attempted` promise no file-size bound. Maintenance failures do not change a successful drain's exit status; data remains subject to the unchanged durability guarantees below.
 

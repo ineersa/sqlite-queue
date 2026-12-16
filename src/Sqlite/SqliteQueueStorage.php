@@ -28,7 +28,9 @@ use function Amp\async;
 final class SqliteQueueStorage
 {
     private const int BUSY_TIMEOUT_MILLISECONDS = 5_000;
-    private const int WAL_AUTOCHECKPOINT_PAGES = 1_000;
+    private const int PAGE_SIZE_BYTES = 1_024;
+    private const string SECURE_DELETE_MODE = 'FAST';
+    private const int WAL_AUTOCHECKPOINT_PAGES = 4_000;
     private const int MINIMUM_RECLAIMABLE_BYTES = 1_048_576;
     /** Vacuum only when at least one quarter of the database is free. */
     private const int FREE_PAGE_RATIO_DENOMINATOR = 4;
@@ -78,6 +80,8 @@ final class SqliteQueueStorage
             })
             ->withTransactionMode(SqliteTransactionMode::Immediate)
             ->withBusyTimeout(self::BUSY_TIMEOUT_MILLISECONDS)
+            ->withPragma('page_size', self::PAGE_SIZE_BYTES)
+            ->withPragma('secure_delete', self::SECURE_DELETE_MODE)
             ->withPragma('wal_autocheckpoint', self::WAL_AUTOCHECKPOINT_PAGES)
             ->withWorkerOperations([QueueWorkerProtocol::OPERATION_NAME => $workerOperation]);
 
