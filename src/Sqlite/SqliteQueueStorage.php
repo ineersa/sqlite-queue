@@ -117,7 +117,8 @@ final class SqliteQueueStorage
                 throw new \RuntimeException('Queue storage requires effective file-backed WAL mode.');
             }
             $tableSql = str_replace('CREATE TABLE IF NOT EXISTS ', 'CREATE TABLE ', explode(';', QueueSql::SCHEMA_SQL, 2)[0]);
-            // The IMMEDIATE transaction makes the schema decision under SQLite's write lock, so concurrent openers upgrade a legacy table once.
+            // With open()'s IMMEDIATE mode the schema decision runs under SQLite's write lock, so concurrent openers upgrade a legacy table once.
+            // A deferred fromConnection() connection that loses the race fails with SQLITE_BUSY instead; nothing is changed twice.
             $schema = $connection->beginTransaction();
             try {
                 $existing = self::scalar($schema, "SELECT (SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_messages')");
