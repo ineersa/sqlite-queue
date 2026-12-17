@@ -32,7 +32,7 @@ The package requires `amphp/process ^2.1.2`, including for downstream installs. 
 | SQLite version | At least 3.31.0, checked during initialization. |
 | Journal mode | WAL, verified by readback. |
 | Synchronous mode | NORMAL by default, or FULL; verified against the requested mode. |
-| Page size | 1,024 bytes for newly created databases; broker startup rebuilds recognized legacy 4,096-byte queues to 1,024 bytes once before readiness (direct engine callers and custom page sizes retain their page size). |
+| Page size | 1,024 bytes for newly created databases; broker startup automatically rebuilds recognized legacy 4,096-byte queue databases to 1,024 bytes once before readiness under `FULL` sync (direct callers and custom page sizes are unchanged). |
 | Secure delete | `FAST` (may retain deleted data on freed overflow pages until overwritten or vacuumed). |
 | SQLite busy timeout | 5,000 milliseconds. |
 | WAL autocheckpoint | 4,000 pages (~4 MiB on 1,024-byte databases; ~16 MiB on unmigrated 4,096-byte databases). |
@@ -41,8 +41,6 @@ The package requires `amphp/process ^2.1.2`, including for downstream installs. 
 The public broker configuration selects synchronous mode with `--synchronous=normal|full` or bundle `sqlite_queue.synchronous`. PHP callers use `SqliteSynchronousMode`.
 
 The advanced [engine API](queue-engine.md#opening-and-ownership) can take exclusive ownership of an already configured driver connection. It does not grant concurrent access to that connection or make independent database access safe while a broker owns the file.
-
-Broker startup automatically rebuilds a recognized legacy 4,096-byte queue (`user_version = 0`, canonical `queue_messages` table, no unrelated objects) to 1,024-byte pages once under the broker's lifetime locks and startup storage budget (`BrokerFactory::storageOperationTimeoutSeconds`, 10 s default), requiring temporary disk space of up to ~2x the database size. Under `PRAGMA synchronous = FULL`, it checkpoints WAL, persists a nonzero `user_version` marker before switching to `DELETE` mode for `VACUUM`, restores WAL, verifies page size and `PRAGMA integrity_check`, clears `user_version`, and then restores the configured synchronous mode. Busy checkpoints fail closed before setting the marker; later errors or failed verification fail closed without readiness and keep the marker so restarts retry or fail closed until repaired. Offline backups around an interrupted startup must preserve any hot `-journal` with matching `-wal` and `-shm` companions; see [offline backup and restore](operations.md#back-up-offline).
 
 ## Cancellation and budgets
 
