@@ -324,7 +324,8 @@ final class BrokerTest extends TestCase
             $this->startBrokerWithGatedServer($gate, 0, true);
             $database = new \SQLite3($this->database->path());
             if ($claim) {
-                $this->assertTrue($database->exec("INSERT INTO queue_messages (queue, body, headers, available_at) VALUES ('jobs', x'7061796c6f6164', x'', ".$this->now.')'));
+                $this->assertTrue($database->exec("INSERT INTO queue_messages (queue, available_at) VALUES ('jobs', ".$this->now.')'));
+                $this->assertTrue($database->exec("INSERT INTO queue_payloads (id, body, headers) VALUES (last_insert_rowid(), x'7061796c6f6164', x'')"));
             }
             $client = $this->connectClient();
             $cancel = new DeferredCancellation();

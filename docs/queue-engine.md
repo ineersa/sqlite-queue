@@ -35,9 +35,9 @@ try {
 }
 ```
 
-`open()` accepts named `synchronous`, `cancellation`, and `connector` arguments. The default is `SqliteSynchronousMode::Normal`; pass `Ineersa\SqliteQueue\Sqlite\SqliteSynchronousMode::Full` for FULL. Omit `connector` to keep the driver's default `ProcessContextFactory` isolation, or pass a configured `Fabpot\Amp\Sqlite\SqliteConnector` when the host must control worker process launch. In-memory databases and an empty path are rejected. Initialization verifies SQLite 3.31.0 or newer, WAL, and the selected synchronous mode, then creates the table and indexes if absent. The standard connection uses a 1,024-byte page size for new databases (existing databases retain their page size), `PRAGMA secure_delete = FAST` (which may retain deleted data on freed overflow pages until overwritten or vacuumed), a 5,000-millisecond busy timeout, and a 4,000-page WAL autocheckpoint threshold (~4 MiB at 1,024-byte pages; ~16 MiB on existing 4,096-byte databases).
+`open()` accepts named `synchronous`, `cancellation`, and `connector` arguments. The default is `SqliteSynchronousMode::Normal`; pass `Ineersa\SqliteQueue\Sqlite\SqliteSynchronousMode::Full` for FULL. Omit `connector` to keep the driver's default `ProcessContextFactory` isolation, or pass a configured `Fabpot\Amp\Sqlite\SqliteConnector` when the host must control worker process launch. In-memory databases and an empty path are rejected. Initialization verifies SQLite 3.31.0 or newer, WAL, and the selected synchronous mode, then creates the tables and indexes if absent, upgrading a recognized pre-split single-table schema as described under [schema upgrade](#schema-upgrade). The standard connection uses a 1,024-byte page size for new databases (existing databases retain their page size), `PRAGMA secure_delete = FAST` (which may retain deleted data on freed overflow pages until overwritten or vacuumed), a 5,000-millisecond busy timeout, and a 4,000-page WAL autocheckpoint threshold (~4 MiB at 1,024-byte pages; ~16 MiB on existing 4,096-byte databases).
 
-`SqliteQueueStorage::fromConnection(SqliteWorkerOperationConnection $connection, SqliteSynchronousMode $synchronous, ?Cancellation $cancellation = null): self` transfers exclusive ownership of an acquired driver connection. The connection must already have the required configuration and queue worker-operation registration. Initialization verifies configuration and creates the schema; failure closes the transferred connection. Do not reuse that connection, change its configuration, or modify its schema concurrently.
+`SqliteQueueStorage::fromConnection(SqliteWorkerOperationConnection $connection, SqliteSynchronousMode $synchronous, ?Cancellation $cancellation = null): self` transfers exclusive ownership of an acquired driver connection. The connection must already have the required configuration and queue worker-operation registration. Initialization verifies configuration and creates or upgrades the schema; failure closes the transferred connection. Do not reuse that connection, change its configuration, or modify its schema concurrently.
 
 `new Queue(SqliteQueueStorage $storage, int $visibilityTimeout = 60000)` requires positive visibility milliseconds. Queue does not acquire or close storage. Invalid visibility leaves caller-owned storage open. A Queue cannot be cloned; each new instance creates a fresh epoch.
 
@@ -72,18 +72,19 @@ Configuration is available through `configuration(): array`, a startup snapshot 
 
 ## Schema and ordering
 
-`queue_messages` holds all queues. SQLite also maintains `sqlite_sequence` for AUTOINCREMENT.
+`queue_messages` holds identity, queue, availability and reservation metadata for all queues. `queue_payloads` holds the immutable body and headers under the same `id`. SQLite also maintains `sqlite_sequence` for AUTOINCREMENT.
 
 | Column | Meaning |
 | --- | --- |
 | `id INTEGER PRIMARY KEY AUTOINCREMENT` | Insertion sequence and identity. Committed IDs are not reused after ordinary deletion. |
 | `queue TEXT NOT NULL` | Logical queue name. QueueName validation belongs to the API boundary. |
-| `body BLOB NOT NULL`, `headers BLOB NOT NULL` | Opaque payloads; CHECK constraints require BLOB storage types. |
 | `available_at INTEGER NOT NULL` | Send deadline; a CHECK requires a nonnegative value. |
 | `reserved_until INTEGER` | Current visibility expiry, initially null. |
 | `reservation_token TEXT` | Random 256-bit delivery token, initially null. |
 | `owner_id TEXT` | Caller-supplied owner identity, initially null. |
 | `broker_epoch TEXT` | Random 256-bit Queue identity, initially null. |
+
+`queue_payloads` has `id INTEGER PRIMARY KEY` plus `body BLOB NOT NULL` and `headers BLOB NOT NULL`, opaque payloads whose CHECK constraints require BLOB storage types. Insert writes both rows and settlement deletes both rows in one worker transaction, so a payload never outlives its metadata. A metadata row without its payload fails the claim instead of being skipped.
 
 A CHECK requires the four reservation fields to be either all null or all populated. The worker calculates nonnegative wall-clock milliseconds and rejects deadline overflow. Claim and renewal do not change `available_at`.
 
@@ -95,15 +96,37 @@ A CHECK requires the four reservation fields to be either all null or all popula
 Receive selects the lowest eligible ID:
 
 ```sql
-SELECT id, body, headers, available_at FROM queue_messages
-WHERE queue = ? AND available_at <= ?
-  AND (reserved_until IS NULL OR reserved_until <= ?)
-ORDER BY id LIMIT 1
+SELECT m.id, p.body, p.headers, m.available_at
+FROM queue_messages m LEFT JOIN queue_payloads p ON p.id = m.id
+WHERE m.queue = ? AND m.available_at <= ?
+  AND (m.reserved_until IS NULL OR m.reserved_until <= ?)
+ORDER BY m.id LIMIT 1
 ```
 
 The complete claim runs inside one immediate transaction: acquire the write lock, sample time, select and validate the payload, conditionally reserve the row, then commit. Empty selection or a zero-row reservation update returns `null` after rollback. Driver materialization limits can reject oversized stored payloads before the reservation update; this is an error, not an empty-queue result. The operation does not use DML `RETURNING`.
 
+Claim, renewal and redelivery update only the small `queue_messages` row. A growing row would make SQLite rewrite every overflow page of an inline payload, so keeping payloads in their own table keeps those writes independent of payload size. Committed WAL frames per operation, measured through the storage worker at 1,024-byte pages with an empty WAL before each operation:
+
+| Body bytes | Layout | Insert | Reserve | Renew | Settle | Total |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 256 | single table | 4 | 2 | 2 | 3 | 11 |
+| 256 | split | 5 | 2 | 2 | 4 | 13 |
+| 1,024 | single table | 7 | 5 | 2 | 5 | 19 |
+| 1,024 | split | 7 | 2 | 2 | 6 | 17 |
+| 65,536 | single table | 70 | 68 | 2 | 5 | 145 |
+| 65,536 | split | 70 | 2 | 2 | 6 | 80 |
+| 2,378,311 | single table | 2,337 | 2,344 | 2 | 14 | 4,697 |
+| 2,378,311 | split | 2,337 | 2 | 2 | 15 | 2,356 |
+
+Messages small enough to share a page with their metadata (below roughly 900 bytes) pay one extra page on insert and on settlement. Larger messages no longer rewrite the payload when they are reserved.
+
 Effective eligibility is `max(available_at, coalesce(reserved_until, available_at))`. `earliestEligibility()` returns the minimum for a queue, including a past timestamp when work is already ready. It does not hold a transaction while waiting for a future deadline. The [delivery contracts](contracts.md#eligibility-and-ordering) explain clock changes and the distinction between selection order and completion order.
+
+### Schema upgrade
+
+Databases created before the split hold body and headers in `queue_messages`. Every open recognizes that layout only when the table definition matches the released single-table schema exactly and the only other objects are its two indexes. One IMMEDIATE transaction then decides and upgrades under SQLite's write lock, so concurrent openers upgrade it once. The transaction copies payloads into `queue_payloads`, recreates `queue_messages` and its indexes, and restores the copied metadata. Pending, delayed and reserved rows keep their IDs, bytes, deadlines and reservation fields, and the AUTOINCREMENT high-water mark survives deletes of the newest rows. Any failure rolls back the whole upgrade and leaves the legacy layout intact; the next open retries it.
+
+Initialization rejects a `queue_messages` table matching neither layout, or a legacy layout with extra objects such as views or triggers, before changing anything. The upgrade temporarily needs free disk space for a second copy of the payloads. Its time grows with stored payload volume and is bounded by the caller's startup cancellation; the broker uses its 10-second startup storage budget. The old table's pages become free space: broker startup on a 4,096-byte database upgrades the schema first and then runs the page-size rebuild, which vacuums them. On 1,024-byte databases, [shutdown maintenance](sqlite-worker.md) reclaims them once its free-space thresholds are met. Earlier package versions cannot use an upgraded database; downgrading requires a backup taken before the upgrade.
 
 ## Visibility and receipts
 

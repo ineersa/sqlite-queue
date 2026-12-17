@@ -132,11 +132,12 @@ final class QueueWorkerFaultTest extends ProcessTestCase
                 $observer->exec('BEGIN IMMEDIATE');
             }
             $rows = $observer->querySingle('SELECT count(*) FROM queue_messages');
+            $this->assertSame($rows, $observer->querySingle('SELECT count(*) FROM queue_payloads'));
             if (QueueStorageOperation::Settle === $operation && $committed) {
                 $this->assertSame(0, $rows);
             } else {
                 $this->assertSame(1, $rows);
-                $row = $observer->querySingle('SELECT body, owner_id, broker_epoch, reservation_token, reserved_until FROM queue_messages', true);
+                $row = $observer->querySingle('SELECT p.body, m.owner_id, m.broker_epoch, m.reservation_token, m.reserved_until FROM queue_messages m JOIN queue_payloads p ON p.id = m.id', true);
                 $this->assertSame('payload', $row['body']);
                 $reserved = QueueStorageOperation::Settle === $operation || QueueStorageOperation::Keepalive === $operation || $committed;
                 $this->assertSame($reserved ? self::OWNER : null, $row['owner_id']);

@@ -85,7 +85,7 @@ class QueueWorkerOperation implements Operation
 
             return new OperationResultDTO(Outcome::Rollback, ['validation_error' => $error->value]);
         }
-        $result = $this->sql->execute(QueueSql::INSERT_SQL, [$queue, new SqliteBlob($body), new SqliteBlob($headers), $deadline]);
+        $result = $this->sql->execute(QueueSql::INSERT_SQL, [$queue, $deadline]);
         $id = $result['last_insert_id'];
         if (null === $id) {
             throw new \RuntimeException('Insert did not return a message identity.');
@@ -93,6 +93,8 @@ class QueueWorkerOperation implements Operation
         if ($id <= 0) {
             throw new \RuntimeException('Insert did not return a positive message identity.');
         }
+        // Same worker transaction: a failure here rolls back the metadata row too.
+        $this->sql->execute(QueueSql::INSERT_PAYLOAD_SQL, [$id, new SqliteBlob($body), new SqliteBlob($headers)]);
 
         return new OperationResultDTO(Outcome::Commit, ['id' => $id]);
     }
@@ -172,6 +174,9 @@ class QueueWorkerOperation implements Operation
         }
         if (1 !== $changed) {
             throw new \RuntimeException('Settlement DELETE did not affect exactly one reservation.');
+        }
+        if (1 !== $this->sql->execute(QueueSql::DELETE_PAYLOAD_SQL, [$id])['row_count']) {
+            throw new \RuntimeException('Settlement did not delete exactly one message payload.');
         }
 
         return SettlementResultEnum::Settled;
