@@ -344,6 +344,9 @@ final class ShutdownMaintenanceTest extends TestCase
             }
 
             $broker = (new BrokerFactory($fixture->path(), $fixture->path('broker.sock')))->create();
+            $storage = (new \ReflectionProperty($broker, 'storage'))->getValue($broker);
+            $this->assertInstanceOf(SqliteQueueStorage::class, $storage);
+            $this->assertSame(SqliteSynchronousMode::Normal, $storage->synchronousMode());
             $this->assertSame(0, $broker->run(static fn () => $broker->stop()));
             $db = new \SQLite3($fixture->path());
             try {
@@ -381,6 +384,7 @@ final class ShutdownMaintenanceTest extends TestCase
             [2_048, 0, QueueSql::SCHEMA_SQL],
             [4_096, 7, QueueSql::SCHEMA_SQL],
             [4_096, 0, str_replace('INTEGER PRIMARY KEY AUTOINCREMENT', 'INTEGER PRIMARY KEY', QueueSql::SCHEMA_SQL)],
+            [4_096, 0, str_replace("CHECK (typeof(body) = 'blob')", '', QueueSql::SCHEMA_SQL)],
             [4_096, 0, QueueSql::SCHEMA_SQL."\nCREATE TABLE sqliteXextra (id INTEGER PRIMARY KEY);"],
         ];
         foreach ($cases as [$pageSize, $version, $sql]) {
@@ -431,7 +435,8 @@ final class ShutdownMaintenanceTest extends TestCase
             $db = new \SQLite3($fixture->path());
             try {
                 $this->assertSame(1_024, $db->querySingle('PRAGMA page_size'));
-                $this->assertNotSame(0, $db->querySingle('PRAGMA user_version'));
+                $pendingVersion = (int) $db->querySingle('PRAGMA user_version');
+                $this->assertNotSame(0, $pendingVersion);
                 $db->exec('DELETE FROM queue_messages WHERE available_at < 0');
             } finally {
                 $db->close();
@@ -449,6 +454,28 @@ final class ShutdownMaintenanceTest extends TestCase
             }
         } finally {
             $fixture->remove();
+        }
+        $interrupted = new IsolatedDatabase();
+        try {
+            $this->seed($interrupted, self::SMALL_PAYLOAD_BYTES, 1, 4_096);
+            $db = new \SQLite3($interrupted->path());
+            try {
+                $db->exec('PRAGMA user_version='.$pendingVersion);
+            } finally {
+                $db->close();
+            }
+            $broker = (new BrokerFactory($interrupted->path(), $interrupted->path('broker.sock')))->create();
+            $this->assertSame(0, $broker->run(static fn () => $broker->stop()));
+            $db = new \SQLite3($interrupted->path());
+            try {
+                $this->assertSame(1_024, $db->querySingle('PRAGMA page_size'));
+                $this->assertSame(0, $db->querySingle('PRAGMA user_version'));
+                $this->assertSame('pending-1', $db->querySingle('SELECT body FROM queue_messages WHERE id = 1'));
+            } finally {
+                $db->close();
+            }
+        } finally {
+            $interrupted->remove();
         }
     }
 
