@@ -32,10 +32,10 @@ The package requires `amphp/process ^2.1.2`, including for downstream installs. 
 | SQLite version | At least 3.31.0, checked during initialization. |
 | Journal mode | WAL, verified by readback. |
 | Synchronous mode | NORMAL by default, or FULL; verified against the requested mode. |
-| Page size | 1,024 bytes for newly created databases; existing databases retain their page size. |
+| Page size | 1,024 bytes for newly created databases; broker startup automatically rebuilds recognized legacy 4,096-byte queue databases to 1,024 bytes once before readiness under `FULL` sync (direct callers and custom page sizes are unchanged). |
 | Secure delete | `FAST` (may retain deleted data on freed overflow pages until overwritten or vacuumed). |
 | SQLite busy timeout | 5,000 milliseconds. |
-| WAL autocheckpoint | 4,000 pages (~4 MiB on 1,024-byte databases; ~16 MiB on existing 4,096-byte databases). |
+| WAL autocheckpoint | 4,000 pages (~4 MiB on 1,024-byte databases; ~16 MiB on unmigrated 4,096-byte databases). |
 | Write transaction mode | Immediate. |
 
 The public broker configuration selects synchronous mode with `--synchronous=normal|full` or bundle `sqlite_queue.synchronous`. PHP callers use `SqliteSynchronousMode`.

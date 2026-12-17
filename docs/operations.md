@@ -107,7 +107,7 @@ Use a controlled outage unless you have separately designed and tested an online
 
 1. Pause publishers and stop new consumer work. Allow active handlers to finish and settle, or apply your application's explicit cancellation policy.
 2. Stop publishers and consumers, then stop the broker gracefully. Verify that all of these processes and the broker's owned SQLite child have exited. Prevent supervisors from restarting them during the backup.
-3. Preserve the database and any `-wal` and `-shm` companions together until a SQLite-consistent backup has been created. Do not delete a leftover WAL to make the directory look clean.
+3. Preserve the database and any matching `-journal`, `-wal`, and `-shm` companions together until a SQLite-consistent backup has been created. Do not delete a leftover rollback journal or WAL to make the directory look clean.
 4. Use SQLite's backup facility to produce a consistent database snapshot. For example, if the separate `sqlite3` command-line utility is installed:
 
    ```sh
@@ -127,7 +127,7 @@ The `sqlite3` utility in this example is an operator tool, not a package runtime
 Restoration can resurrect messages whose effects already happened after the backup was taken. Plan reconciliation and duplicate-effect protection before restarting consumers.
 
 1. Stop publishers, consumers and the broker. Verify the whole owned process tree has exited and prevent automatic restarts.
-2. Preserve the current database and its matching SQLite `-wal` and `-shm` companions as an incident copy in a separate private directory. Leave lifetime-lock sidecars in place. Do not mix an older restored database with the previous database's WAL.
+2. Preserve the current database and its matching SQLite `-journal`, `-wal`, and `-shm` companions as an incident copy in a separate private directory. Leave lifetime-lock sidecars in place. Never mix a restored database with old `-journal`, `-wal`, or `-shm` sidecars from another copy.
 3. Restore the verified snapshot to the configured database path. Restore ownership to the broker's Unix user, private parent permissions of `0700`, and file permissions of `0600`. Keep a copy of the backup rather than moving your only recovery image into service.
 4. Check the endpoint separately. If a stale socket remains, follow [stale endpoint recovery](#recover-a-stale-endpoint); never delete it unconditionally.
 5. Start the broker with the intended durability and reservation settings. Wait for `ready` and check its reported database and endpoint before admitting clients.

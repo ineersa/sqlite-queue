@@ -90,7 +90,7 @@ final class BrokerFactory
             $this->assertNotCancelled();
             $startupDeadline = new TimeoutCancellation($this->storageOperationTimeoutSeconds, 'Broker storage startup deadline expired.');
             $startupCancellation = null === $this->cancellation ? $startupDeadline : new CompositeCancellation($this->cancellation, $startupDeadline);
-            $storage = SqliteQueueStorage::open($locks->database, $this->synchronous, $startupCancellation, $this->workerOperation, $this->limits, $this->connector);
+            $storage = SqliteQueueStorage::open($locks->database, $this->synchronous, $startupCancellation, $this->workerOperation, $this->limits, $this->connector, brokerStartup: true);
             unset($startupCancellation, $startupDeadline);
             $release[] = $storage->close(...);
             $clock = $this->clock ?? static fn (): int => (int) floor(microtime(true) * 1000);
