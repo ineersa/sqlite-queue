@@ -330,6 +330,128 @@ final class ShutdownMaintenanceTest extends TestCase
         }
     }
 
+    public function testBrokerRebuildsLegacy4KibQueueOnceAndGuardsLookalikes(): void
+    {
+        $fixture = new IsolatedDatabase();
+        try {
+            $this->seed($fixture, self::SMALL_PAYLOAD_BYTES, 2, 4_096);
+            SqliteQueueStorage::open($fixture->path())->close();
+            $db = new \SQLite3($fixture->path());
+            try {
+                $this->assertSame(4_096, $db->querySingle('PRAGMA page_size'));
+            } finally {
+                $db->close();
+            }
+
+            $broker = (new BrokerFactory($fixture->path(), $fixture->path('broker.sock')))->create();
+            $this->assertSame(0, $broker->run(static fn () => $broker->stop()));
+            $db = new \SQLite3($fixture->path());
+            try {
+                $this->assertSame(1_024, $db->querySingle('PRAGMA page_size'));
+                $this->assertSame('wal', strtolower((string) $db->querySingle('PRAGMA journal_mode')));
+                $this->assertSame(0, $db->querySingle('PRAGMA user_version'));
+                $this->assertSame('ok', $db->querySingle('PRAGMA integrity_check'));
+                $this->assertSame(3, $db->querySingle("SELECT seq FROM sqlite_sequence WHERE name = 'queue_messages'"));
+                $rows = $db->query('SELECT id, body, headers, available_at FROM queue_messages ORDER BY id');
+                for ($id = 1; $id <= 2; ++$id) {
+                    $this->assertSame(
+                        ['id' => $id, 'body' => 'pending-'.$id, 'headers' => '{"test":true}', 'available_at' => self::PENDING_AVAILABLE_AT_MILLISECONDS],
+                        $rows->fetchArray(\SQLITE3_ASSOC),
+                    );
+                }
+                $rows->finalize();
+                $schemaVersion = $db->querySingle('PRAGMA schema_version');
+            } finally {
+                $db->close();
+            }
+
+            $reopen = (new BrokerFactory($fixture->path(), $fixture->path('broker.sock')))->create();
+            $this->assertSame(0, $reopen->run(static fn () => $reopen->stop()));
+            $db = new \SQLite3($fixture->path());
+            try {
+                $this->assertSame($schemaVersion, $db->querySingle('PRAGMA schema_version'), 'Reopen must not VACUUM again.');
+            } finally {
+                $db->close();
+            }
+        } finally {
+            $fixture->remove();
+        }
+
+        $cases = [
+            [2_048, 0, QueueSql::SCHEMA_SQL],
+            [4_096, 7, QueueSql::SCHEMA_SQL],
+            [4_096, 0, str_replace('INTEGER PRIMARY KEY AUTOINCREMENT', 'INTEGER PRIMARY KEY', QueueSql::SCHEMA_SQL)],
+            [4_096, 0, QueueSql::SCHEMA_SQL."\nCREATE TABLE sqliteXextra (id INTEGER PRIMARY KEY);"],
+        ];
+        foreach ($cases as [$pageSize, $version, $sql]) {
+            $guard = new IsolatedDatabase();
+            try {
+                $db = new \SQLite3($guard->path());
+                try {
+                    $db->exec('PRAGMA page_size='.$pageSize.'; PRAGMA journal_mode=wal;'.$sql.(0 !== $version ? '; PRAGMA user_version='.$version : ''));
+                } finally {
+                    $db->close();
+                }
+                chmod($guard->path(), 0o600);
+                $broker = (new BrokerFactory($guard->path(), $guard->path('broker.sock')))->create();
+                $this->assertSame(0, $broker->run(static fn () => $broker->stop()));
+                $db = new \SQLite3($guard->path());
+                try {
+                    $this->assertSame($pageSize, $db->querySingle('PRAGMA page_size'));
+                    $this->assertSame($version, $db->querySingle('PRAGMA user_version'));
+                } finally {
+                    $db->close();
+                }
+            } finally {
+                $guard->remove();
+            }
+        }
+    }
+
+    public function testFailedRebuildVerificationPersistsPendingStateUntilRepaired(): void
+    {
+        $fixture = new IsolatedDatabase();
+        try {
+            $this->seed($fixture, self::SMALL_PAYLOAD_BYTES, 1, 4_096);
+            $db = new \SQLite3($fixture->path());
+            try {
+                $db->exec("PRAGMA ignore_check_constraints=ON; INSERT INTO queue_messages(queue,body,headers,available_at) VALUES ('bad',X'01',X'',-1);");
+            } finally {
+                $db->close();
+            }
+            for ($i = 0; $i < 2; ++$i) {
+                try {
+                    (new BrokerFactory($fixture->path(), $fixture->path('broker.sock')))->create();
+                    $this->fail('Expected failed verification.');
+                } catch (\RuntimeException $e) {
+                    $this->assertStringContainsString('integrity check', $e->getMessage());
+                }
+                $this->assertFileDoesNotExist($fixture->path('broker.sock'));
+            }
+            $db = new \SQLite3($fixture->path());
+            try {
+                $this->assertSame(1_024, $db->querySingle('PRAGMA page_size'));
+                $this->assertNotSame(0, $db->querySingle('PRAGMA user_version'));
+                $db->exec('DELETE FROM queue_messages WHERE available_at < 0');
+            } finally {
+                $db->close();
+            }
+            $broker = (new BrokerFactory($fixture->path(), $fixture->path('broker.sock')))->create();
+            $this->assertSame(0, $broker->run(static fn () => $broker->stop()));
+            $db = new \SQLite3($fixture->path());
+            try {
+                $this->assertSame(0, $db->querySingle('PRAGMA user_version'));
+                $this->assertSame('ok', $db->querySingle('PRAGMA integrity_check'));
+                $this->assertSame(1, $db->querySingle('SELECT count(*) FROM queue_messages'));
+                $this->assertSame('pending-1', $db->querySingle('SELECT body FROM queue_messages WHERE id = 1'));
+            } finally {
+                $db->close();
+            }
+        } finally {
+            $fixture->remove();
+        }
+    }
+
     private function fireShutdownDeadline(Broker $broker): void
     {
         $timerId = (new \ReflectionProperty(Broker::class, 'shutdownTimer'))->getValue($broker);
@@ -344,11 +466,12 @@ final class ShutdownMaintenanceTest extends TestCase
         ($timer->closure)($timerId);
     }
 
-    private function seed(IsolatedDatabase $fixture, int $payloadBytes, int $remaining): int
+    private function seed(IsolatedDatabase $fixture, int $payloadBytes, int $remaining, int $pageSize = 1_024): int
     {
         $db = new \SQLite3($fixture->path());
         $db->enableExceptions(true);
         try {
+            $db->exec('PRAGMA page_size='.$pageSize);
             $db->exec('PRAGMA auto_vacuum=NONE');
             $db->exec(QueueSql::SCHEMA_SQL);
             for ($id = 1; $id <= $remaining; ++$id) {
