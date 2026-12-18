@@ -85,13 +85,21 @@ class QueueWorkerOperation implements Operation
 
             return new OperationResultDTO(Outcome::Rollback, ['validation_error' => $error->value]);
         }
-        $result = $this->sql->execute(QueueSql::INSERT_SQL, [$queue, new SqliteBlob($body), new SqliteBlob($headers), $deadline]);
+        $result = $this->sql->execute(QueueSql::INSERT_SQL, [$queue, $deadline]);
+        // A trigger's RAISE(IGNORE) skips a row without an error, so both inserts must report exactly one stored row, as settlement does.
+        if (1 !== $result['row_count']) {
+            throw new \RuntimeException('Insert did not store exactly one message.');
+        }
         $id = $result['last_insert_id'];
         if (null === $id) {
             throw new \RuntimeException('Insert did not return a message identity.');
         }
         if ($id <= 0) {
             throw new \RuntimeException('Insert did not return a positive message identity.');
+        }
+        // Same worker transaction: a failure here rolls back the metadata row too.
+        if (1 !== $this->sql->execute(QueueSql::INSERT_PAYLOAD_SQL, [$id, new SqliteBlob($body), new SqliteBlob($headers)])['row_count']) {
+            throw new \RuntimeException('Insert did not store exactly one message payload.');
         }
 
         return new OperationResultDTO(Outcome::Commit, ['id' => $id]);
@@ -172,6 +180,9 @@ class QueueWorkerOperation implements Operation
         }
         if (1 !== $changed) {
             throw new \RuntimeException('Settlement DELETE did not affect exactly one reservation.');
+        }
+        if (1 !== $this->sql->execute(QueueSql::DELETE_PAYLOAD_SQL, [$id])['row_count']) {
+            throw new \RuntimeException('Settlement did not delete exactly one message payload.');
         }
 
         return SettlementResultEnum::Settled;

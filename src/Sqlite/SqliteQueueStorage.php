@@ -11,6 +11,7 @@ use Amp\DeferredFuture;
 use Fabpot\Amp\Sqlite\SqliteConfig;
 use Fabpot\Amp\Sqlite\SqliteConnector;
 use Fabpot\Amp\Sqlite\SqliteJournalMode;
+use Fabpot\Amp\Sqlite\SqliteLink;
 use Fabpot\Amp\Sqlite\SqliteSynchronousMode as DriverSynchronousMode;
 use Fabpot\Amp\Sqlite\SqliteTransactionMode;
 use Fabpot\Amp\Sqlite\SqliteWorkerOperationConnection;
@@ -115,10 +116,69 @@ final class SqliteQueueStorage
             if ('wal' !== $configuration['journal_mode']) {
                 throw new \RuntimeException('Queue storage requires effective file-backed WAL mode.');
             }
+            // Exact sqlite_master text of every object SCHEMA_SQL creates, keyed by type and name.
+            $current = [];
+            foreach (explode(';', QueueSql::SCHEMA_SQL) as $statement) {
+                if (1 === preg_match('/^CREATE (TABLE|INDEX) IF NOT EXISTS (\w+) /', trim($statement), $match)) {
+                    $current[strtolower($match[1]).' '.$match[2]] = str_replace(' IF NOT EXISTS', '', trim($statement));
+                }
+            }
+            ksort($current);
+            $name = static fn (string $object): string => explode(' ', $object, 2)[1];
+            $names = array_map($name, array_keys($current));
+            // Released single-table layout; databases created before queue_messages_ready existed lack that index.
+            $legacyLayout = ['index queue_messages_order' => $current['index queue_messages_order'], 'index queue_messages_ready' => $current['index queue_messages_ready'], 'table queue_messages' => QueueSql::LEGACY_TABLE_SQL];
+            $legacyWithoutReady = array_diff_key($legacyLayout, ['index queue_messages_ready' => true]);
+            // With open()'s IMMEDIATE mode the schema decision runs under SQLite's write lock, so concurrent openers upgrade a legacy table once.
+            // A deferred fromConnection() connection that loses the race fails with SQLITE_BUSY instead; nothing is changed twice.
+            $schema = $connection->beginTransaction();
+            try {
+                // Unqualified queue SQL resolves temp objects first, so a shadowing temp object would divert durable rows into temp storage.
+                $quoted = "'".implode("', '", $names)."'";
+                if (0 !== self::scalar($schema, "SELECT count(*) FROM temp.sqlite_master WHERE name IN ($quoted) OR tbl_name IN ($quoted)")) {
+                    throw new \RuntimeException('Connection has temporary schema objects that shadow queue storage.');
+                }
+                $objects = [];
+                $result = $schema->query("SELECT type || ' ' || name AS object, sql FROM main.sqlite_master WHERE name NOT GLOB 'sqlite_*'");
+                try {
+                    while (null !== $row = $result->fetchRow()) {
+                        $objects[(string) $row['object']] = $row['sql'];
+                    }
+                } finally {
+                    $result->close();
+                }
+                ksort($objects);
+                $legacy = QueueSql::LEGACY_TABLE_SQL === ($objects['table queue_messages'] ?? null);
+                if ($legacy && $objects !== $legacyLayout && $objects !== $legacyWithoutReady) {
+                    // Migration drops and recreates queue_messages, so it refuses anything it could not preserve exactly.
+                    throw new \RuntimeException('Legacy queue database contains unexpected schema objects.');
+                }
+                $complete = array_intersect_key($objects, $current) === $current;
+                $absent = [] === array_intersect($names, array_map($name, array_keys($objects)));
+                if (!$legacy && !$complete && !$absent) {
+                    throw new \RuntimeException('Existing queue schema is incomplete or unsupported.');
+                }
+                if (!$complete) {
+                    foreach (explode(';', $legacy ? QueueSql::LEGACY_SPLIT_SQL : QueueSql::SCHEMA_SQL) as $statement) {
+                        if ('' !== trim($statement)) {
+                            $schema->query($statement)->close();
+                        }
+                    }
+                }
+                $schema->commit();
+            } catch (\Throwable $error) {
+                try {
+                    if ($schema->isActive()) {
+                        $schema->rollback();
+                    }
+                } finally {
+                    // Rollback failure must not replace the schema diagnostic.
+                    throw $error;
+                }
+            }
             if ($brokerStartup && self::LEGACY_PAGE_SIZE_BYTES === (int) self::scalar($connection, 'PRAGMA page_size') && 0 === (int) self::scalar($connection, 'PRAGMA user_version')) {
-                $tableSql = str_replace('CREATE TABLE IF NOT EXISTS ', 'CREATE TABLE ', explode(';', QueueSql::SCHEMA_SQL, 2)[0]);
-                $canonical = $tableSql === self::scalar($connection, "SELECT (SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'queue_messages')")
-                    && 0 === (int) self::scalar($connection, "SELECT count(*) FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' AND NOT (type = 'table' AND name = 'queue_messages') AND NOT (type = 'index' AND tbl_name = 'queue_messages' AND name IN ('queue_messages_order', 'queue_messages_ready'))");
+                // Rebuild only a database holding exactly the queue schema; one with foreign objects keeps its page size.
+                $canonical = $legacy || $objects === $current;
                 if ($canonical) {
                     $connection->query('PRAGMA synchronous = FULL')->close();
                     if (2 !== self::scalar($connection, 'PRAGMA synchronous')) {
@@ -147,7 +207,6 @@ final class SqliteQueueStorage
                     }
                 }
             }
-            $connection->executeScript(QueueSql::SCHEMA_SQL);
             $executor = $connection->createWorkerOperationExecutor($limits->maximumResultBytes(), QueueWorkerProtocol::MAXIMUM_RESULT_ROWS);
 
             return new self($connection, $executor, $configuration, $limits);
@@ -412,7 +471,7 @@ final class SqliteQueueStorage
     /** SQLite reads mutable state; checkpoint pragmas also change it.
      * @phpstan-impure
      */
-    private static function scalar(SqliteWorkerOperationConnection $connection, string $sql): mixed
+    private static function scalar(SqliteLink $connection, string $sql): mixed
     {
         $result = $connection->query($sql);
         try {

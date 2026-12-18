@@ -65,7 +65,8 @@ final class ShutdownMaintenanceTest extends TestCase
                 $this->assertSame(0, $db->querySingle('PRAGMA freelist_count'));
                 $this->assertLessThan($before, filesize($fixture->path()));
                 $this->assertSame($remaining, $db->querySingle('SELECT count(*) FROM queue_messages'));
-                $rows = $db->query('SELECT id, body, headers, available_at FROM queue_messages ORDER BY id');
+                $this->assertSame($remaining, $db->querySingle('SELECT count(*) FROM queue_payloads'));
+                $rows = $db->query('SELECT m.id, p.body, p.headers, m.available_at FROM queue_messages m JOIN queue_payloads p ON p.id = m.id ORDER BY m.id');
                 for ($id = 1; $id <= $remaining; ++$id) {
                     $this->assertSame(['id' => $id, 'body' => 'pending-'.$id, 'headers' => '{"test":true}', 'available_at' => self::PENDING_AVAILABLE_AT_MILLISECONDS], $rows->fetchArray(\SQLITE3_ASSOC));
                 }
@@ -193,8 +194,10 @@ final class ShutdownMaintenanceTest extends TestCase
             try {
                 // Reuse existing free pages, then free one of eight equal-size payloads.
                 for ($i = 0; $i < 8; ++$i) {
-                    $db->exec("INSERT INTO queue_messages(queue,body,headers,available_at) VALUES ('test',zeroblob(".self::LARGE_PAYLOAD_BYTES."),X'',0)");
+                    $db->exec("INSERT INTO queue_messages(queue,available_at) VALUES ('test',0)");
+                    $db->exec('INSERT INTO queue_payloads(id,body,headers) VALUES (last_insert_rowid(),zeroblob('.self::LARGE_PAYLOAD_BYTES."),X'')");
                 }
+                $db->exec('DELETE FROM queue_payloads WHERE id=(SELECT max(id) FROM queue_messages)');
                 $db->exec('DELETE FROM queue_messages WHERE id=(SELECT max(id) FROM queue_messages)');
                 $this->assertGreaterThanOrEqual(self::MINIMUM_RECLAIMABLE_BYTES, $db->querySingle('PRAGMA freelist_count') * $db->querySingle('PRAGMA page_size'));
             } finally {
@@ -353,9 +356,12 @@ final class ShutdownMaintenanceTest extends TestCase
             $db->exec('PRAGMA auto_vacuum=NONE');
             $db->exec(QueueSql::SCHEMA_SQL);
             for ($id = 1; $id <= $remaining; ++$id) {
-                $db->exec("INSERT INTO queue_messages(queue,body,headers,available_at) VALUES ('test',CAST('pending-".$id."' AS BLOB),CAST('{\"test\":true}' AS BLOB),".self::PENDING_AVAILABLE_AT_MILLISECONDS.')');
+                $db->exec("INSERT INTO queue_messages(queue,available_at) VALUES ('test',".self::PENDING_AVAILABLE_AT_MILLISECONDS.')');
+                $db->exec("INSERT INTO queue_payloads(id,body,headers) VALUES (last_insert_rowid(),CAST('pending-".$id."' AS BLOB),CAST('{\"test\":true}' AS BLOB))");
             }
-            $db->exec("INSERT INTO queue_messages(queue,body,headers,available_at) VALUES ('garbage',zeroblob(".$payloadBytes."),X'',0)");
+            $db->exec("INSERT INTO queue_messages(queue,available_at) VALUES ('garbage',0)");
+            $db->exec('INSERT INTO queue_payloads(id,body,headers) VALUES (last_insert_rowid(),zeroblob('.$payloadBytes."),X'')");
+            $db->exec("DELETE FROM queue_payloads WHERE id IN (SELECT id FROM queue_messages WHERE queue='garbage')");
             $db->exec("DELETE FROM queue_messages WHERE queue='garbage'");
         } finally {
             $db->close();
