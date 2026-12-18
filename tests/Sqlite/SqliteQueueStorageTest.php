@@ -9,12 +9,17 @@ use Amp\Parallel\Context\ProcessContext;
 use Amp\Parallel\Context\ProcessContextFactory;
 use Amp\Process\Process;
 use Amp\TimeoutCancellation;
+use Fabpot\Amp\Sqlite\SqliteConfig;
 use Fabpot\Amp\Sqlite\SqliteConnector;
+use Fabpot\Amp\Sqlite\SqliteJournalMode;
+use Fabpot\Amp\Sqlite\SqliteTransactionMode;
 use Ineersa\SqliteQueue\Broker\BrokerFactory;
 use Ineersa\SqliteQueue\Client;
 use Ineersa\SqliteQueue\Command\BrokerCommand;
 use Ineersa\SqliteQueue\Protocol\Limits;
 use Ineersa\SqliteQueue\Sqlite\QueueSql;
+use Ineersa\SqliteQueue\Sqlite\QueueWorkerOperation;
+use Ineersa\SqliteQueue\Sqlite\QueueWorkerProtocol;
 use Ineersa\SqliteQueue\Sqlite\SettlementResultEnum;
 use Ineersa\SqliteQueue\Sqlite\SqliteQueueStorage;
 use Ineersa\SqliteQueue\Sqlite\SqliteSynchronousMode;
@@ -268,36 +273,149 @@ final class SqliteQueueStorageTest extends TestCase
         }
     }
 
-    /** @return iterable<string, array{string, string}> */
+    /** @return iterable<string, array{bool, string, string}> */
     public static function rejectedSchemas(): iterable
     {
-        yield 'unknown table shape' => ['ALTER TABLE queue_messages ADD COLUMN note TEXT', 'Existing queue_messages table has an unsupported schema.'];
-        yield 'unexpected legacy object' => ['CREATE VIEW queue_view AS SELECT id FROM queue_messages', 'Legacy queue database contains unexpected schema objects.'];
-        yield 'failed row copy' => ['PRAGMA ignore_check_constraints = ON; UPDATE queue_messages SET available_at = -1 WHERE id = 4', 'CHECK constraint failed'];
+        $unsupported = 'Existing queue schema is incomplete or unsupported.';
+        $unexpected = 'Legacy queue database contains unexpected schema objects.';
+        yield 'unknown legacy table shape' => [true, 'ALTER TABLE queue_messages ADD COLUMN note TEXT', $unsupported];
+        yield 'unexpected legacy view' => [true, 'CREATE VIEW queue_view AS SELECT id FROM queue_messages', $unexpected];
+        yield 'legacy trigger sharing the ready index name' => [true, 'CREATE TRIGGER queue_messages_ready AFTER INSERT ON queue_messages BEGIN SELECT 1; END', $unexpected];
+        yield 'legacy trigger replacing the ready index' => [true, 'DROP INDEX queue_messages_ready; CREATE TRIGGER queue_messages_ready AFTER INSERT ON queue_messages BEGIN SELECT 1; END', $unexpected];
+        yield 'legacy index with another definition' => [true, 'DROP INDEX queue_messages_order; CREATE INDEX queue_messages_order ON queue_messages (queue)', $unexpected];
+        yield 'legacy table beside a payload table' => [true, 'CREATE TABLE queue_payloads (id INTEGER PRIMARY KEY, body BLOB, headers BLOB)', $unexpected];
+        yield 'failed legacy row copy' => [true, 'PRAGMA ignore_check_constraints = ON; UPDATE queue_messages SET available_at = -1 WHERE id = 4', 'CHECK constraint failed'];
+        yield 'payload identity without uniqueness' => [false, 'DROP TABLE queue_payloads; CREATE TABLE queue_payloads (id INTEGER NOT NULL, body BLOB NOT NULL, headers BLOB NOT NULL)', $unsupported];
+        yield 'missing payload table' => [false, 'DROP TABLE queue_payloads', $unsupported];
+        yield 'missing metadata table' => [false, 'DROP TABLE queue_messages', $unsupported];
+        yield 'missing ready index' => [false, 'DROP INDEX queue_messages_ready', $unsupported];
+        yield 'ready index with another definition' => [false, 'DROP INDEX queue_messages_ready; CREATE INDEX queue_messages_ready ON queue_messages (queue, available_at)', $unsupported];
+        yield 'payload view in place of the table' => [false, 'DROP TABLE queue_payloads; CREATE VIEW queue_payloads AS SELECT id, NULL AS body, NULL AS headers FROM queue_messages', $unsupported];
     }
 
     #[DataProvider('rejectedSchemas')]
-    public function testUnsupportedOrFailedUpgradeLeavesDatabaseUnchanged(string $change, string $message): void
+    public function testUnsupportedIncompleteOrFailedSchemaLeavesDatabaseUnchanged(bool $legacy, string $change, string $message): void
     {
         $database = new IsolatedDatabase();
         try {
-            $this->seedLegacy($database);
+            if ($legacy) {
+                $this->seedLegacy($database);
+            } else {
+                $storage = SqliteQueueStorage::open($database->path());
+                try {
+                    $storage->insert('jobs', 'stored', 'h', 0);
+                } finally {
+                    $storage->close();
+                }
+            }
             $db = new \SQLite3($database->path());
+            $db->enableExceptions(true);
             try {
                 $db->exec($change);
             } finally {
                 $db->close();
             }
             $schema = $this->schema($database);
-            $rows = $this->scalar($database, 'SELECT group_concat(id || hex(body) || hex(headers) || available_at, \',\') FROM queue_messages');
+            $snapshot = fn (): mixed => 'table' === $this->scalar($database, "SELECT type FROM sqlite_master WHERE name = 'queue_messages'")
+                ? $this->scalar($database, $legacy
+                    ? 'SELECT group_concat(id || hex(body) || hex(headers) || available_at, \',\') FROM queue_messages'
+                    : 'SELECT group_concat(id || available_at, \',\') FROM queue_messages')
+                : null;
+            $rows = $snapshot();
             try {
                 SqliteQueueStorage::open($database->path())->close();
-                $this->fail('Unsupported or failed upgrades must not open the queue.');
+                $this->fail('Unsupported, incomplete or failed schema initialization must not open the queue.');
             } catch (\Throwable $error) {
                 $this->assertStringContainsString($message, $error->getMessage());
             }
             $this->assertSame($schema, $this->schema($database));
-            $this->assertSame($rows, $this->scalar($database, 'SELECT group_concat(id || hex(body) || hex(headers) || available_at, \',\') FROM queue_messages'));
+            $this->assertSame($rows, $snapshot());
+        } finally {
+            $database->remove();
+        }
+    }
+
+    /** @return iterable<string, array{list<string>}> */
+    public static function shadowingTemporaryObjects(): iterable
+    {
+        yield 'temp queue_messages' => [['CREATE TEMP TABLE queue_messages (id INTEGER PRIMARY KEY)']];
+        yield 'temp queue_payloads' => [['CREATE TEMP TABLE queue_payloads (id INTEGER PRIMARY KEY, body BLOB, headers BLOB)']];
+        yield 'temp queue_messages_order' => [['CREATE TEMP TABLE shadow_rows (value INTEGER)', 'CREATE INDEX temp.queue_messages_order ON shadow_rows (value)']];
+        yield 'temp queue_messages_ready' => [['CREATE TEMP TABLE shadow_rows (value INTEGER)', 'CREATE INDEX temp.queue_messages_ready ON shadow_rows (value)']];
+        yield 'temp trigger on persistent table' => [['CREATE TEMP TRIGGER shadow_insert BEFORE INSERT ON main.queue_messages BEGIN SELECT RAISE(IGNORE); END']];
+    }
+
+    /** @param list<string> $statements */
+    #[DataProvider('shadowingTemporaryObjects')]
+    public function testTemporaryObjectsShadowingQueueStorageAreRejectedBeforeUpgrade(array $statements): void
+    {
+        $database = new IsolatedDatabase();
+        $fresh = new IsolatedDatabase();
+        try {
+            $legacy = $this->seedLegacy($database);
+            $schema = $this->schema($database);
+            $connection = (new SqliteConnector())->connect((new SqliteConfig($database->path()))
+                ->withJournalMode(SqliteJournalMode::Wal)
+                ->withTransactionMode(SqliteTransactionMode::Immediate)
+                ->withWorkerOperations([QueueWorkerProtocol::OPERATION_NAME => QueueWorkerOperation::class]));
+            foreach ($statements as $statement) {
+                $connection->query($statement)->close();
+            }
+            try {
+                SqliteQueueStorage::fromConnection($connection, SqliteSynchronousMode::Normal)->close();
+                $this->fail('Temporary objects shadowing queue storage must not open the queue.');
+            } catch (\RuntimeException $error) {
+                $this->assertSame('Connection has temporary schema objects that shadow queue storage.', $error->getMessage());
+            }
+            $this->assertSame($schema, $this->schema($database), 'Rejection happens before any mutation.');
+            $this->assertSame($legacy, $this->messages($database));
+
+            SqliteQueueStorage::open($fresh->path())->close();
+            SqliteQueueStorage::open($database->path())->close();
+            $this->assertSame($this->schema($fresh), $this->schema($database));
+            $this->assertSame($legacy, $this->messages($database), 'A clean reopen upgrades with every payload preserved.');
+        } finally {
+            $database->remove();
+            $fresh->remove();
+        }
+    }
+
+    /** @return iterable<string, array{string, string}> */
+    public static function ignoredInserts(): iterable
+    {
+        yield 'metadata row' => ['queue_messages', 'Insert did not store exactly one message.'];
+        yield 'payload row' => ['queue_payloads', 'Insert did not store exactly one message payload.'];
+    }
+
+    #[DataProvider('ignoredInserts')]
+    public function testInsertSilentlyIgnoredByTriggerRollsBack(string $table, string $message): void
+    {
+        $database = new IsolatedDatabase();
+        try {
+            $storage = SqliteQueueStorage::open($database->path());
+            try {
+                // A settled earlier message leaves last_insert_rowid and a free payload identity behind on the worker connection.
+                $id = $storage->insert('jobs', 'earlier', '', 0);
+                $this->assertNotNull($storage->claim('jobs', 'owner', 'epoch', 'token', self::VISIBILITY_MILLISECONDS));
+                $this->assertSame(SettlementResultEnum::Settled, $storage->settle($id, 'token', 'owner', 'epoch'));
+                $db = new \SQLite3($database->path());
+                $db->enableExceptions(true);
+                try {
+                    $db->exec("CREATE TRIGGER ignore_insert BEFORE INSERT ON $table BEGIN SELECT RAISE(IGNORE); END");
+                } finally {
+                    $db->close();
+                }
+                try {
+                    $storage->insert('jobs', 'lost', '', 0);
+                    $this->fail('An insert that stored no row must not be confirmed.');
+                } catch (\Throwable $error) {
+                    $this->assertStringContainsString($message, $error->getMessage());
+                }
+            } finally {
+                $storage->close();
+            }
+            $this->assertSame(0, $this->scalar($database, 'SELECT count(*) FROM queue_messages'));
+            $this->assertSame(0, $this->scalar($database, 'SELECT count(*) FROM queue_payloads'));
         } finally {
             $database->remove();
         }
@@ -316,8 +434,10 @@ final class SqliteQueueStorageTest extends TestCase
         try {
             $db->exec('PRAGMA journal_mode = WAL');
             $db->exec(QueueSql::LEGACY_TABLE_SQL);
-            $db->exec('CREATE INDEX queue_messages_order ON queue_messages (queue, id)');
-            $db->exec('CREATE INDEX queue_messages_ready ON queue_messages (queue, max(available_at, coalesce(reserved_until, available_at)))');
+            // The released index definitions are unchanged, so their exact text comes from the current schema.
+            foreach (\array_slice(explode(';', QueueSql::SCHEMA_SQL), 2, 2) as $index) {
+                $db->exec(str_replace(' IF NOT EXISTS', '', $index));
+            }
             $insert = $db->prepare('INSERT INTO queue_messages (queue, body, headers, available_at, reserved_until, reservation_token, owner_id, broker_epoch) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
             $rows = [
                 ['jobs', "\x00binary\xff".random_bytes(3_000), "{\"h\":\"\x00\"}", 0, null, null, null, null],

@@ -496,7 +496,8 @@ final class QueueTest extends ProcessTestCase
             $result->finalize();
             $plan = implode('; ', $details);
             $this->assertStringContainsString('queue_messages_order', $plan);
-            $this->assertStringContainsString('SEARCH p USING INTEGER PRIMARY KEY', $plan);
+            // SQLite before 3.36 prints "SEARCH TABLE queue_payloads AS p USING ...", later versions "SEARCH p USING ...".
+            $this->assertStringContainsString('p USING INTEGER PRIMARY KEY', $plan);
             $this->assertStringNotContainsString('TEMP B-TREE', $plan);
             $this->assertStringNotContainsString('SCAN', $plan);
         } finally {

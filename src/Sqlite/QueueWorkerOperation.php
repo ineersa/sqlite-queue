@@ -86,6 +86,10 @@ class QueueWorkerOperation implements Operation
             return new OperationResultDTO(Outcome::Rollback, ['validation_error' => $error->value]);
         }
         $result = $this->sql->execute(QueueSql::INSERT_SQL, [$queue, $deadline]);
+        // A trigger's RAISE(IGNORE) skips a row without an error, so both inserts must report exactly one stored row, as settlement does.
+        if (1 !== $result['row_count']) {
+            throw new \RuntimeException('Insert did not store exactly one message.');
+        }
         $id = $result['last_insert_id'];
         if (null === $id) {
             throw new \RuntimeException('Insert did not return a message identity.');
@@ -94,7 +98,9 @@ class QueueWorkerOperation implements Operation
             throw new \RuntimeException('Insert did not return a positive message identity.');
         }
         // Same worker transaction: a failure here rolls back the metadata row too.
-        $this->sql->execute(QueueSql::INSERT_PAYLOAD_SQL, [$id, new SqliteBlob($body), new SqliteBlob($headers)]);
+        if (1 !== $this->sql->execute(QueueSql::INSERT_PAYLOAD_SQL, [$id, new SqliteBlob($body), new SqliteBlob($headers)])['row_count']) {
+            throw new \RuntimeException('Insert did not store exactly one message payload.');
+        }
 
         return new OperationResultDTO(Outcome::Commit, ['id' => $id]);
     }
