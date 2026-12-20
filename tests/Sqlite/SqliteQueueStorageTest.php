@@ -306,6 +306,14 @@ final class SqliteQueueStorageTest extends TestCase
         yield 'trigger deleting stored payloads' => [false, 'CREATE TRIGGER lose_payload AFTER INSERT ON queue_payloads BEGIN DELETE FROM queue_payloads WHERE id = NEW.id; END', $triggers];
         yield 'trigger rewriting stored payloads' => [false, "CREATE TRIGGER rewrite_payload AFTER INSERT ON queue_payloads BEGIN UPDATE queue_payloads SET body = x'00' WHERE id = NEW.id; END", $triggers];
         yield 'trigger attached through a mixed-case table name' => [false, 'CREATE TRIGGER lose_message AFTER INSERT ON Queue_Messages BEGIN DELETE FROM queue_messages WHERE id = NEW.id; END', $triggers];
+        $foreignKeys = 'Foreign keys with mutating actions reference queue tables.';
+        $loseOthers = '; CREATE TRIGGER lose_other_payloads AFTER %s ON child BEGIN DELETE FROM queue_payloads WHERE id <> OLD.message_id; END';
+        yield 'cascading child whose trigger deletes other payloads' => [false, 'CREATE TABLE child (message_id INTEGER REFERENCES queue_messages (id) ON DELETE CASCADE)'.\sprintf($loseOthers, 'DELETE'), $foreignKeys];
+        yield 'child set to null on delete' => [false, 'CREATE TABLE child (message_id INTEGER REFERENCES queue_messages (id) ON DELETE SET NULL)'.\sprintf($loseOthers, 'UPDATE'), $foreignKeys];
+        yield 'child set to default on delete' => [false, 'CREATE TABLE child (message_id INTEGER DEFAULT 0 REFERENCES queue_messages (id) ON DELETE SET DEFAULT)'.\sprintf($loseOthers, 'UPDATE'), $foreignKeys];
+        yield 'cascading child of a mixed-case payload table' => [false, 'CREATE TABLE "odd ""child" (message_id INTEGER REFERENCES Queue_Payloads ON DELETE CASCADE)', $foreignKeys];
+        yield 'child following reservation updates' => [false, 'CREATE UNIQUE INDEX unique_token ON queue_messages (reservation_token); CREATE TABLE child (token TEXT REFERENCES queue_messages (reservation_token) ON UPDATE CASCADE)', $foreignKeys];
+        yield 'cascading child without queue tables' => [false, 'DROP TABLE queue_messages; DROP TABLE queue_payloads; CREATE TABLE child (message_id INTEGER REFERENCES queue_messages (id) ON DELETE CASCADE)', $foreignKeys];
     }
 
     #[DataProvider('rejectedSchemas')]
@@ -331,20 +339,24 @@ final class SqliteQueueStorageTest extends TestCase
                 $db->close();
             }
             $schema = $this->schema($database);
-            $snapshot = fn (): mixed => 'table' === $this->scalar($database, "SELECT type FROM sqlite_master WHERE name = 'queue_messages'")
-                ? $this->scalar($database, $legacy
-                    ? 'SELECT group_concat(id || hex(body) || hex(headers) || available_at, \',\') FROM queue_messages'
-                    : 'SELECT group_concat(id || available_at, \',\') FROM queue_messages')
-                : null;
+            $snapshot = fn (): array => array_map(
+                fn (string $table, string $columns): mixed => 'table' === $this->scalar($database, "SELECT type FROM sqlite_master WHERE name = '$table'")
+                    ? $this->scalar($database, "SELECT group_concat($columns, ',') FROM $table")
+                    : null,
+                ['queue_messages', 'queue_payloads'],
+                [$legacy ? 'id || hex(body) || hex(headers) || available_at' : 'id || available_at', 'id || hex(body) || hex(headers)'],
+            );
             $rows = $snapshot();
-            try {
-                SqliteQueueStorage::open($database->path())->close();
-                $this->fail('Unsupported, incomplete or failed schema initialization must not open the queue.');
-            } catch (\Throwable $error) {
-                $this->assertStringContainsString($message, $error->getMessage());
+            foreach ($this->openers($database) as $open) {
+                try {
+                    $open()->close();
+                    $this->fail('Unsupported, incomplete or failed schema initialization must not open the queue.');
+                } catch (\Throwable $error) {
+                    $this->assertStringContainsString($message, $error->getMessage());
+                }
+                $this->assertSame($schema, $this->schema($database));
+                $this->assertSame($rows, $snapshot());
             }
-            $this->assertSame($schema, $this->schema($database));
-            $this->assertSame($rows, $snapshot());
         } finally {
             $database->remove();
         }
@@ -374,18 +386,21 @@ final class SqliteQueueStorageTest extends TestCase
         try {
             $legacy = $this->seedLegacy($database, ['queue_messages_order', 'queue_messages_ready']);
             $schema = $this->schema($database);
-            $connection = $this->connect($database);
-            foreach ($statements as $statement) {
-                $connection->query($statement)->close();
+            // Applications may override NOCASE on their connection; SQLite still resolves identifiers case-insensitively.
+            foreach ([[], ['NOCASE' => 'strcmp']] as $collations) {
+                $connection = $this->connect($database, $collations);
+                foreach ($statements as $statement) {
+                    $connection->query($statement)->close();
+                }
+                try {
+                    SqliteQueueStorage::fromConnection($connection, SqliteSynchronousMode::Normal)->close();
+                    $this->fail('Temporary objects shadowing queue storage must not open the queue.');
+                } catch (\RuntimeException $error) {
+                    $this->assertSame('Connection has temporary schema objects that shadow queue storage.', $error->getMessage());
+                }
+                $this->assertSame($schema, $this->schema($database), 'Rejection happens before any mutation.');
+                $this->assertSame($legacy, $this->messages($database));
             }
-            try {
-                SqliteQueueStorage::fromConnection($connection, SqliteSynchronousMode::Normal)->close();
-                $this->fail('Temporary objects shadowing queue storage must not open the queue.');
-            } catch (\RuntimeException $error) {
-                $this->assertSame('Connection has temporary schema objects that shadow queue storage.', $error->getMessage());
-            }
-            $this->assertSame($schema, $this->schema($database), 'Rejection happens before any mutation.');
-            $this->assertSame($legacy, $this->messages($database));
 
             SqliteQueueStorage::open($fresh->path())->close();
             SqliteQueueStorage::open($database->path())->close();
@@ -418,11 +433,7 @@ final class SqliteQueueStorageTest extends TestCase
                 $db->close();
             }
             $schema = $this->schema($database);
-            $openers = [
-                fn (): SqliteQueueStorage => SqliteQueueStorage::fromConnection($this->connect($database), SqliteSynchronousMode::Normal),
-                static fn (): SqliteQueueStorage => SqliteQueueStorage::open($database->path()),
-            ];
-            foreach ($openers as $open) {
+            foreach ($this->openers($database) as $open) {
                 $message = 'opened';
                 try {
                     $open()->close();
@@ -438,7 +449,7 @@ final class SqliteQueueStorageTest extends TestCase
         }
     }
 
-    public function testUnrelatedObjectsAndTheirTriggersRemainAllowed(): void
+    public function testUnrelatedObjectsAndNonMutatingForeignKeysRemainAllowed(): void
     {
         $database = new IsolatedDatabase();
         try {
@@ -447,18 +458,26 @@ final class SqliteQueueStorageTest extends TestCase
             $db->enableExceptions(true);
             try {
                 $db->exec('CREATE TABLE application_rows (id INTEGER); CREATE VIEW application_view AS SELECT id FROM application_rows; CREATE TRIGGER application_trigger AFTER INSERT ON application_rows BEGIN SELECT 1; END');
+                $db->exec('CREATE TABLE application_parents (id INTEGER PRIMARY KEY); CREATE TABLE application_children (parent_id INTEGER REFERENCES application_parents (id) ON DELETE CASCADE ON UPDATE CASCADE)');
+                // Neither restricting actions nor updates of the never-updated message id can change rows through queue statements.
+                $db->exec('CREATE TABLE message_notes (message_id INTEGER REFERENCES queue_messages (id), payload_id INTEGER REFERENCES queue_payloads ON DELETE RESTRICT, renamed_id INTEGER REFERENCES Queue_Messages (ID) ON UPDATE CASCADE)');
             } finally {
                 $db->close();
             }
             $schema = $this->schema($database);
-            $storage = SqliteQueueStorage::open($database->path());
-            try {
-                $storage->insert('jobs', 'stored', 'h', 0);
-            } finally {
-                $storage->close();
+            foreach ($this->openers($database) as $open) {
+                $storage = $open();
+                try {
+                    $id = $storage->insert('jobs', 'stored', 'h', 0);
+                    $this->assertSame('stored', $this->messages($database)[0]['body']);
+                    $this->assertNotNull($storage->claim('jobs', 'owner', 'epoch', 'token', self::VISIBILITY_MILLISECONDS));
+                    $this->assertSame(SettlementResultEnum::Settled, $storage->settle($id, 'token', 'owner', 'epoch'));
+                } finally {
+                    $storage->close();
+                }
+                $this->assertSame([], $this->messages($database));
+                $this->assertSame($schema, $this->schema($database));
             }
-            $this->assertSame($schema, $this->schema($database));
-            $this->assertSame('stored', $this->messages($database)[0]['body']);
         } finally {
             $database->remove();
         }
@@ -590,9 +609,24 @@ final class SqliteQueueStorageTest extends TestCase
         return $this->messages($database);
     }
 
-    private function connect(IsolatedDatabase $database): SqliteWorkerOperationConnection
+    /** @return list<\Closure(): SqliteQueueStorage> Standard open, and a transferred connection whose NOCASE is case-sensitive. */
+    private function openers(IsolatedDatabase $database): array
     {
-        return (new SqliteConnector())->connect((new SqliteConfig($database->path()))
+        return [
+            static fn (): SqliteQueueStorage => SqliteQueueStorage::open($database->path()),
+            fn (): SqliteQueueStorage => SqliteQueueStorage::fromConnection($this->connect($database, ['NOCASE' => 'strcmp']), SqliteSynchronousMode::Normal),
+        ];
+    }
+
+    /** @param array<string, callable-string> $collations */
+    private function connect(IsolatedDatabase $database, array $collations): SqliteWorkerOperationConnection
+    {
+        $config = new SqliteConfig($database->path());
+        foreach ($collations as $name => $callback) {
+            $config = $config->withCollation($name, $callback);
+        }
+
+        return (new SqliteConnector())->connect($config
             ->withJournalMode(SqliteJournalMode::Wal)
             ->withTransactionMode(SqliteTransactionMode::Immediate)
             ->withWorkerOperations([QueueWorkerProtocol::OPERATION_NAME => QueueWorkerOperation::class]));

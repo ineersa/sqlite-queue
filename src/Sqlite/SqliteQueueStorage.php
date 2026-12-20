@@ -37,6 +37,7 @@ final class SqliteQueueStorage
     /** Vacuum only when at least one quarter of the database is free. */
     private const int FREE_PAGE_RATIO_DENOMINATOR = 4;
     private const string SQLITE_MINIMUM_VERSION = '3.31.0';
+    private const array NON_MUTATING_FOREIGN_KEY_ACTIONS = ['NO ACTION', 'RESTRICT'];
     private bool $closeStarted = false;
     /** @var DeferredFuture<void> Completion of the first close, including driver cleanup. */
     private readonly DeferredFuture $closeCompletion;
@@ -133,20 +134,29 @@ final class SqliteQueueStorage
             // A deferred fromConnection() connection that loses the race fails with SQLITE_BUSY instead; nothing is changed twice.
             $schema = $connection->beginTransaction();
             try {
-                // Unqualified queue SQL resolves temp objects first, so a shadowing temp object would divert durable rows into temp storage.
-                // SQLite identifiers are ASCII case-insensitive, and tbl_name keeps the case a trigger was declared with.
-                $quoted = "'".implode("', '", $names)."'";
-                if (0 !== self::scalar($schema, "SELECT count(*) FROM temp.sqlite_master WHERE name COLLATE NOCASE IN ($quoted) OR tbl_name COLLATE NOCASE IN ($quoted)")) {
-                    throw new \RuntimeException('Connection has temporary schema objects that shadow queue storage.');
-                }
+                // SQLite resolves identifiers ASCII case-insensitively, but connections may override NOCASE and SQL functions, so names are compared in PHP.
+                $isQueueName = static fn (mixed $identifier): bool => \in_array(strtolower((string) $identifier), $names, true);
                 $objects = [];
-                $result = $schema->query("SELECT type || ' ' || name AS object, sql FROM main.sqlite_master WHERE name NOT GLOB 'sqlite_*'");
+                $shadowed = false;
+                $triggered = false;
+                $result = $schema->query("SELECT 'main' AS origin, type, name, tbl_name, sql FROM main.sqlite_master UNION ALL SELECT 'temp', type, name, tbl_name, sql FROM temp.sqlite_master");
                 try {
                     while (null !== $row = $result->fetchRow()) {
-                        $objects[(string) $row['object']] = $row['sql'];
+                        if ('temp' === $row['origin']) {
+                            $shadowed = $shadowed || $isQueueName($row['name']) || $isQueueName($row['tbl_name']);
+                            continue;
+                        }
+                        $triggered = $triggered || ('trigger' === $row['type'] && $isQueueName($row['tbl_name']));
+                        if (!str_starts_with(strtolower((string) $row['name']), 'sqlite_')) {
+                            $objects[$row['type'].' '.$row['name']] = $row['sql'];
+                        }
                     }
                 } finally {
                     $result->close();
+                }
+                // Unqualified queue SQL resolves temp objects first, so a shadowing temp object would divert durable rows into temp storage.
+                if ($shadowed) {
+                    throw new \RuntimeException('Connection has temporary schema objects that shadow queue storage.');
                 }
                 ksort($objects);
                 $legacy = QueueSql::LEGACY_TABLE_SQL === ($objects['table queue_messages'] ?? null);
@@ -160,8 +170,27 @@ final class SqliteQueueStorage
                     throw new \RuntimeException('Existing queue schema is incomplete or unsupported.');
                 }
                 // Row counts exclude trigger effects, so a trigger could change or delete a stored payload behind a confirmed send.
-                if (0 !== self::scalar($schema, "SELECT count(*) FROM main.sqlite_master WHERE type = 'trigger' AND tbl_name COLLATE NOCASE IN ($quoted)")) {
+                if ($triggered) {
                     throw new \RuntimeException('Queue tables have unsupported triggers.');
+                }
+                // Mutating actions change child rows on queue writes and fire child triggers, which row counts exclude too.
+                // Checked even when this connection does not enforce foreign keys. The message id is never updated, so its ON UPDATE action cannot run.
+                foreach (array_keys($objects) as $object) {
+                    if (!str_starts_with($object, 'table ')) {
+                        continue;
+                    }
+                    $result = $schema->query('PRAGMA main.foreign_key_list("'.str_replace('"', '""', $name($object)).'")');
+                    try {
+                        while (null !== $row = $result->fetchRow()) {
+                            $mutatesOnDelete = !\in_array($row['on_delete'], self::NON_MUTATING_FOREIGN_KEY_ACTIONS, true);
+                            $mutatesOnUpdate = !\in_array($row['on_update'], self::NON_MUTATING_FOREIGN_KEY_ACTIONS, true) && 'id' !== strtolower((string) ($row['to'] ?? 'id'));
+                            if ($isQueueName($row['table']) && ($mutatesOnDelete || $mutatesOnUpdate)) {
+                                throw new \RuntimeException('Foreign keys with mutating actions reference queue tables.');
+                            }
+                        }
+                    } finally {
+                        $result->close();
+                    }
                 }
                 if (!$complete) {
                     foreach (explode(';', $legacy ? QueueSql::LEGACY_SPLIT_SQL : QueueSql::SCHEMA_SQL) as $statement) {
