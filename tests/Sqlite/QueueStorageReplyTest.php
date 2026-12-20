@@ -227,7 +227,7 @@ final class QueueStorageReplyTest extends ProcessTestCase
             $observer->enableExceptions(true);
             try {
                 $observer->exec('PRAGMA ignore_check_constraints = ON');
-                $observer->exec('UPDATE queue_messages SET body = 42');
+                $observer->exec('UPDATE queue_payloads SET body = 42');
             } finally {
                 $observer->close();
             }
@@ -330,7 +330,8 @@ final class QueueStorageReplyTest extends ProcessTestCase
         $observer = new \SQLite3($this->database->path());
         $observer->enableExceptions(true);
         try {
-            $result = $observer->query('SELECT * FROM queue_messages ORDER BY id');
+            $this->assertSame(0, $observer->querySingle('SELECT count(*) FROM queue_payloads WHERE id NOT IN (SELECT id FROM queue_messages)'), 'Payloads must never outlive their metadata row.');
+            $result = $observer->query('SELECT m.*, p.body, p.headers FROM queue_messages m LEFT JOIN queue_payloads p ON p.id = m.id ORDER BY m.id');
             $rows = [];
             while (false !== ($row = $result->fetchArray(\SQLITE3_ASSOC))) {
                 $rows[] = $row;

@@ -156,8 +156,8 @@ final class StorageDeadlineTest extends ProcessTestCase
             $observer = new \SQLite3($this->database->path());
             try {
                 $observer->exec('BEGIN IMMEDIATE');
-                $this->assertSame(1, $observer->querySingle("SELECT count(*) FROM queue_messages WHERE CAST(body AS TEXT) = 'prior-confirmation'"));
-                $this->assertSame(0, $observer->querySingle("SELECT count(*) FROM queue_messages WHERE CAST(body AS TEXT) IN ('unconfirmed', 'must-not-dispatch')"));
+                $this->assertSame(1, $observer->querySingle("SELECT count(*) FROM queue_payloads WHERE CAST(body AS TEXT) = 'prior-confirmation'"));
+                $this->assertSame(0, $observer->querySingle("SELECT count(*) FROM queue_payloads WHERE CAST(body AS TEXT) IN ('unconfirmed', 'must-not-dispatch')"));
                 $observer->exec('ROLLBACK');
             } finally {
                 $observer->close();
@@ -232,7 +232,7 @@ final class StorageDeadlineTest extends ProcessTestCase
     public static function startupQueries(): iterable
     {
         yield 'readback' => ['PRAGMA journal_mode'];
-        yield 'schema' => [QueueSql::SCHEMA_SQL];
+        yield 'schema' => [explode(';', QueueSql::SCHEMA_SQL, 2)[0]];
     }
 
     #[DataProvider('startupQueries')]
@@ -329,7 +329,7 @@ final class StorageDeadlineTest extends ProcessTestCase
             }
             $observer = new \SQLite3($this->database->path());
             try {
-                $this->assertSame(Operation::Send === $operation && !$expire ? 1 : 0, $observer->querySingle("SELECT count(*) FROM queue_messages WHERE CAST(body AS TEXT) = 'during-stop'"));
+                $this->assertSame(Operation::Send === $operation && !$expire ? 1 : 0, $observer->querySingle("SELECT count(*) FROM queue_payloads WHERE CAST(body AS TEXT) = 'during-stop'"));
                 if (Operation::Acknowledge === $operation) {
                     $this->assertSame(0, $observer->querySingle('SELECT count(*) FROM queue_messages'));
                 }

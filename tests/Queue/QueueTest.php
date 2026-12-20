@@ -21,6 +21,7 @@ use Ineersa\SqliteQueue\Exception\ReceiptOwnerMismatchException;
 use Ineersa\SqliteQueue\Exception\ReceiptTokenMismatchException;
 use Ineersa\SqliteQueue\Protocol\Limits;
 use Ineersa\SqliteQueue\Queue;
+use Ineersa\SqliteQueue\Sqlite\QueueSql;
 use Ineersa\SqliteQueue\Sqlite\QueueWorkerProtocol;
 use Ineersa\SqliteQueue\Sqlite\SqliteQueueStorage;
 use Ineersa\SqliteQueue\Sqlite\SqliteSynchronousMode;
@@ -483,7 +484,11 @@ final class QueueTest extends ProcessTestCase
         $queue->receive($this->queueName('jobs'), $this->owner());
         $database = new \SQLite3($this->database->path());
         try {
-            $result = $database->query("EXPLAIN QUERY PLAN SELECT id, body, headers, available_at FROM queue_messages WHERE queue = 'jobs' AND available_at <= 1700000000000 AND (reserved_until IS NULL OR reserved_until <= 1700000000000) ORDER BY id LIMIT 1");
+            $statement = $database->prepare('EXPLAIN QUERY PLAN '.QueueSql::ELIGIBLE_SQL);
+            $statement->bindValue(1, 'jobs');
+            $statement->bindValue(2, 1_700_000_000_000);
+            $statement->bindValue(3, 1_700_000_000_000);
+            $result = $statement->execute();
             $details = [];
             while (false !== ($row = $result->fetchArray(\SQLITE3_ASSOC))) {
                 $details[] = $row['detail'];
@@ -491,8 +496,10 @@ final class QueueTest extends ProcessTestCase
             $result->finalize();
             $plan = implode('; ', $details);
             $this->assertStringContainsString('queue_messages_order', $plan);
+            // SQLite before 3.36 prints "SEARCH TABLE queue_payloads AS p USING ...", later versions "SEARCH p USING ...".
+            $this->assertStringContainsString('p USING INTEGER PRIMARY KEY', $plan);
             $this->assertStringNotContainsString('TEMP B-TREE', $plan);
-            $this->assertStringNotContainsString('SCAN queue_messages', $plan);
+            $this->assertStringNotContainsString('SCAN', $plan);
         } finally {
             $database->close();
         }
@@ -546,7 +553,7 @@ final class QueueTest extends ProcessTestCase
                 $external->busyTimeout(0);
                 try {
                     try {
-                        $external->exec("INSERT INTO queue_messages (queue, body, headers, available_at) VALUES ('blocked', X'', X'', 0)");
+                        $external->exec("INSERT INTO queue_messages (queue, available_at) VALUES ('blocked', 0)");
                         $this->fail('Clock must run while BEGIN IMMEDIATE owns the write transaction.');
                     } catch (\SQLite3Exception) {
                         $this->assertSame(self::SQLITE_BUSY_CODE, $external->lastErrorCode());
@@ -580,7 +587,7 @@ final class QueueTest extends ProcessTestCase
         $this->storages[] = $storage;
         $storage->insert('jobs', 'ok', '', 0);
         $oversized = str_repeat('x', Limits::MAX_PAYLOAD + 1);
-        $this->bindExec('UPDATE queue_messages SET body = ?', $oversized);
+        $this->bindExec('UPDATE queue_payloads SET body = ?', $oversized);
         try {
             $storage->claim(
                 'jobs',
@@ -688,7 +695,7 @@ final class QueueTest extends ProcessTestCase
     {
         $queue = $this->open();
         $queue->send($this->queueName(), 'bounded');
-        $this->bindExec('UPDATE queue_messages SET body = ?', str_repeat('x', QueueWorkerProtocol::MAXIMUM_RESULT_BYTES + 1));
+        $this->bindExec('UPDATE queue_payloads SET body = ?', str_repeat('x', QueueWorkerProtocol::MAXIMUM_RESULT_BYTES + 1));
         $this->exec('CREATE TRIGGER suppress_update BEFORE UPDATE ON queue_messages BEGIN SELECT RAISE(IGNORE); END');
         try {
             $queue->receive($this->queueName(), $this->owner());
@@ -751,7 +758,7 @@ final class QueueTest extends ProcessTestCase
         }
         $this->assertNotNull($failure);
         $this->assertInstanceOf(SqliteQueryError::class, $failure);
-        $this->assertSame(\Ineersa\SqliteQueue\Sqlite\QueueSql::INSERT_SQL, $failure->getQuery());
+        $this->assertSame(QueueSql::INSERT_PAYLOAD_SQL, $failure->getQuery());
         $this->assertSame(self::SQLITE_FULL_CODE, $failure->getResultCode());
         $this->assertSame(self::SQLITE_FULL_CODE, $failure->getExtendedResultCode());
         $this->assertStringContainsString('full', strtolower($failure->getMessage()));

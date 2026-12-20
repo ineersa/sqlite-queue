@@ -149,7 +149,9 @@ final class BrokerProcessTest extends TestCase
             $db->createCollation(self::INVALID_UTF8_COLLATION, strcmp(...));
             $db->exec('CREATE TABLE other (value TEXT COLLATE "'.self::INVALID_UTF8_COLLATION.'")');
             $db->exec('CREATE INDEX other_values ON other(value)');
-            $db->exec("INSERT INTO queue_messages(queue,body,headers,available_at) VALUES ('garbage',zeroblob(".self::RECLAIMABLE_PAYLOAD_BYTES."),X'',0)");
+            $db->exec("INSERT INTO queue_messages(queue,available_at) VALUES ('garbage',0)");
+            $db->exec('INSERT INTO queue_payloads(id,body,headers) VALUES (last_insert_rowid(),zeroblob('.self::RECLAIMABLE_PAYLOAD_BYTES."),X'')");
+            $db->exec('DELETE FROM queue_payloads');
             $db->exec('DELETE FROM queue_messages');
         } finally {
             $db->close();
