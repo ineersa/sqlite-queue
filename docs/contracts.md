@@ -18,7 +18,7 @@ The standalone command is `vendor/bin/sqlite-queue broker`; the bundle command i
 
 ## Storage and durability
 
-SQLite is the authoritative store. One table holds all named queues; publishing to a new name needs no migration. There is no message cache that can replace committed database state.
+SQLite is the authoritative store. All named queues share one message metadata table and one payload table, so publishing to a new name needs no migration. The [engine schema](queue-engine.md#schema-and-ordering) describes both. There is no message cache that can replace committed database state.
 
 | Operation | Success means |
 | --- | --- |
@@ -56,7 +56,7 @@ A receipt identifies a delivery and is fenced by its message ID, owning connecti
 | Consumer disconnects or crashes | The persisted reservation remains until its last committed expiry. |
 | Receipt expires | ACK, reject, and renewal fail, even if no other consumer has reclaimed the message. |
 | Message is reclaimed | A new token identifies the new delivery. Old receipts cannot modify it. |
-| ACK or reject succeeds | The row is deleted. Reject is terminal, not a request for redelivery. |
+| ACK or reject succeeds | The message's metadata and payload rows are deleted atomically. Reject is terminal, not a request for redelivery. |
 | Messenger retries | Messenger publishes a new message with its own delay and identity. |
 
 Consumer-initiated keepalive extends an unexpired reservation to `max(existing expiry, now + max(configured reservation duration, requested minimum))`. It keeps the receipt and token unchanged, never shortens expiry, and cannot revive an expired, settled, or reclaimed delivery. Successful renewals allow indefinite processing; there is no cumulative processing or receive-count cap.

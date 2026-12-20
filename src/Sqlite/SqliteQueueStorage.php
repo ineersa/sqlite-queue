@@ -134,8 +134,9 @@ final class SqliteQueueStorage
             $schema = $connection->beginTransaction();
             try {
                 // Unqualified queue SQL resolves temp objects first, so a shadowing temp object would divert durable rows into temp storage.
+                // SQLite identifiers are ASCII case-insensitive, and tbl_name keeps the case a trigger was declared with.
                 $quoted = "'".implode("', '", $names)."'";
-                if (0 !== self::scalar($schema, "SELECT count(*) FROM temp.sqlite_master WHERE name IN ($quoted) OR tbl_name IN ($quoted)")) {
+                if (0 !== self::scalar($schema, "SELECT count(*) FROM temp.sqlite_master WHERE name COLLATE NOCASE IN ($quoted) OR tbl_name COLLATE NOCASE IN ($quoted)")) {
                     throw new \RuntimeException('Connection has temporary schema objects that shadow queue storage.');
                 }
                 $objects = [];
@@ -154,9 +155,13 @@ final class SqliteQueueStorage
                     throw new \RuntimeException('Legacy queue database contains unexpected schema objects.');
                 }
                 $complete = array_intersect_key($objects, $current) === $current;
-                $absent = [] === array_intersect($names, array_map($name, array_keys($objects)));
+                $absent = [] === array_intersect($names, array_map(strtolower(...), array_map($name, array_keys($objects))));
                 if (!$legacy && !$complete && !$absent) {
                     throw new \RuntimeException('Existing queue schema is incomplete or unsupported.');
+                }
+                // Row counts exclude trigger effects, so a trigger could change or delete a stored payload behind a confirmed send.
+                if (0 !== self::scalar($schema, "SELECT count(*) FROM main.sqlite_master WHERE type = 'trigger' AND tbl_name COLLATE NOCASE IN ($quoted)")) {
+                    throw new \RuntimeException('Queue tables have unsupported triggers.');
                 }
                 if (!$complete) {
                     foreach (explode(';', $legacy ? QueueSql::LEGACY_SPLIT_SQL : QueueSql::SCHEMA_SQL) as $statement) {
